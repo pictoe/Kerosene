@@ -39,16 +39,30 @@ std::string g_lastName;
 
 struct Character { uint32_t hash; const char* name; };
 // joaat hashes the shipped scripts pass to the persistent-character natives (ScriptHook VI's
-// trainer_data.inc); names recovered by hashing the public GTA VI name list. Unnamed ones keep their hash.
+// trainer_data.inc); names recovered by hashing the public GTA VI name list. The ones not in it are named by what they
+// were seen wearing when become (2026-12-14); 0x3B767561 isn't loaded at that point of the story and keeps its hash.
 const Character kCharacters[] = {
     {0x072B3FF4u, "Jason"}, {0xD058819Fu, "Lucia"}, {0x89F3B0F2u, "Chester"}, {0xBF1039AFu, "Shanese"},
     {0xE71C90BBu, "Vicki"}, {0x48AF935Au, "Vinny"}, {0x0862229Au, "dj_bd"}, {0x7793429Du, "dj_tipdollaz"},
-    {0x262B0CC1u, nullptr}, {0x30758620u, nullptr}, {0x3C9CB639u, nullptr}, {0x02E1BBB1u, nullptr},
-    {0x0DAA44C8u, nullptr}, {0x3B767561u, nullptr}, {0x5DB8F15Eu, nullptr}, {0x7E6527FFu, nullptr},
-    {0xD22B5422u, nullptr}, {0x032E1164u, nullptr}, {0x187E483Au, nullptr}, {0x275465E6u, nullptr},
-    {0x507456D5u, nullptr}, {0x72516FA9u, nullptr},
+    {0x262B0CC1u, "Ice Cream Seller"}, {0x30758620u, "Gas Station Clerk"}, {0x3C9CB639u, "Security Man (Shirt)"}, {0x02E1BBB1u, "Woman in Dark Dress"},
+    {0x0DAA44C8u, "Security Guard"}, {0x3B767561u, nullptr}, {0x5DB8F15Eu, "Man in White Linen"}, {0x7E6527FFu, "Hotel Front Desk"},
+    {0xD22B5422u, "Bouncer"}, {0x032E1164u, "Dancer (Purple)"}, {0x187E483Au, "Security Man (Tattoos)"}, {0x275465E6u, "Security Man"},
+    {0x507456D5u, "Woman in White Top"}, {0x72516FA9u, "Dancer (Pink)"},
 };
 std::string charName(const Character& c) { return c.name ? i18n::name("category", c.name, c.name) : util::fmt("Character 0x%08X", c.hash); }
+
+// The model of a named story character, for when the story doesn't have the real one loaded.
+const char* standIn(const Character& c) {
+    switch (c.hash) {
+    case 0x89F3B0F2u: return "cs_chester";
+    case 0xBF1039AFu: return "cs_shanese";
+    case 0xE71C90BBu: return "cs_vicki";
+    case 0x48AF935Au: return "cs_vinny_capsik";
+    case 0x0862229Au: return "cs_tal_dj_bd";
+    case 0x7793429Du: return "cs_dj_tipdollaz";
+    }
+    return nullptr;
+}
 
 bool shown(const models::Model& m) { return m.state >= 0 || g_showRejected; }
 
@@ -344,8 +358,7 @@ void buildSavedLooks() {
             const std::string name = models::prettyName(nameOf(l.model));
             m.link(util::fmt("%s, Look %d", name.c_str(), l.index), g_lookPage,
                    "Select: spawn it, become it or take the star off. Right: spawn it now.", [l] { g_lookOpen = l; })
-                .right([l] { spawnInLook(l); }, "Spawn")
-                .exp();
+                .right([l] { spawnInLook(l); }, "Spawn");
         }
         m.info("Saved", "Starred looks are kept between game sessions (Kerosene\\saved_character_looks.ini).",
                [] { return util::fmt("%zu / %d", g_savedLooks.size(), kMaxSavedLooks); });
@@ -358,10 +371,10 @@ void buildSavedLooks() {
         }
         const std::string name = models::prettyName(nameOf(l.model));
         m.info("Look", "The model and its look.", [name, l] { return util::fmt("%s, Look %d", name.c_str(), l.index); });
-        m.action("Spawn in This Look", "Spawn this model 3 m in front of you, in this look.", [l] { spawnInLook(l); }).exp();
+        m.action("Spawn in This Look", "Spawn this model 3 m in front of you, in this look.", [l] { spawnInLook(l); });
         m.action("Become This Look", "Become this model yourself, in this look. Peds > Restore Original Character brings you back.", [l, name] {
             jobs::post(("Changing model to " + name).c_str(), [l] { wardrobe::becomeInLook(l.model, l.index); });
-        }).exp();
+        });
         m.action("Remove Star", "Take this look out of Saved Character Looks.", [l] {
             toggleSavedLook(l.model, l.index);
             ui::pop();
@@ -552,7 +565,6 @@ int buildMenu() {
         .link("Saved Character Looks", g_savedLooksMenu, util::fmt("Looks you starred (Right on a look in Character Looks): spawn "
               "that model in that look, or become it. Up to %d, kept between game sessions.", kMaxSavedLooks))
         .val([] { readSavedLooks(); return util::fmt("%zu", g_savedLooks.size()); })
-        .exp()
         .action("Restore Original Character", "Back to your own story character, where you're standing now (beside the NPC, "
                 "when you were playing as one).", [] {
             jobs::post("Restoring your character", [] {
@@ -605,7 +617,6 @@ int buildMenu() {
             .link("Clothing", wardrobe::pedClothingMenu(),
                   "Dress the ped you spawned last: any piece from the catalog, what it wears, Take Off Everything, Put Clothes Back, outfits.",
                   [] { pruneSpawned(); if (game::exists(g_last)) { npc::select(g_last); wardrobe::pedClothingFor(g_last, ""); } })
-            .exp()
             .action("Delete Last Spawned", "Remove the last ped this spawner made.", [] {
                 pruneSpawned();
                 if (!game::exists(g_last)) return util::notify("Nothing to delete");
@@ -708,23 +719,27 @@ int buildMenu() {
     for (const Character& c : kCharacters) {
         const Character cc = c;
         const std::string nm = charName(c);
-        ch.action("Spawn " + nm, "Spawn this story character next to you (only while the game has the character loaded).", [cc, nm] {
+        ch.action("Spawn " + nm, "Brings this story character to you. When the story doesn't have them around, a copy from their model.", [cc, nm] {
               jobs::post(("Spawning " + nm).c_str(), [cc, nm] {
                   Ped p = characterPed(cc);
+                  const char* stand = standIn(cc);
+                  if (!game::exists(p) && stand) return spawnNamed(stand);  // not loaded by the story: the same person from their model
                   if (!game::exists(p)) return util::notify("%s isn't available at this point of the story", nm.c_str());
+                  util::log("story character %08X: model %s", cc.hash, nameOf(game::modelOf(p)).c_str());
                   game::teleport(p, game::offset(game::me(), 0.f, 2.5f, 0.f));
                   util::notify("%s is here", nm.c_str());
               });
-          }).exp();
+          });
         ch.action("Become " + nm, "Switch your model to this character's model.", [cc, nm] {
               jobs::post(("Becoming " + nm).c_str(), [cc, nm] {
                   Ped p = characterPed(cc);
-                  uint64_t key = game::exists(p) ? game::modelOf(p) : 0;
+                  const char* stand = standIn(cc);
+                  uint64_t key = game::exists(p) ? game::modelOf(p) : stand ? util::modelKey(stand) : 0;
                   if (!key) return util::notify("%s isn't available at this point of the story", nm.c_str());
                   if (game::setPlayerModel(key)) becameNote(nm);
                   else util::notify("The game didn't switch to %s", nm.c_str());
               });
-          }).exp();
+          });
     }
 
     return id;

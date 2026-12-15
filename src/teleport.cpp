@@ -108,6 +108,7 @@ void face(const Entity& e, const Request& r) {
 bool holdUntilLoaded(const Entity& e, Vector3 p, int minMs, int maxMs, const Request* r, bool* gameSaid) {
     const double start = util::now();
     double probeSince = -1;
+    game::settleDeletes();
     hold(e);
     game::teleport(e, p);
     if (r) face(e, *r);
@@ -136,6 +137,7 @@ Landing findGround(const Entity& e, float x, float y, float hint) {
     const double start = util::now();
     std::vector<Step> steps(std::begin(kSteps), std::end(kSteps));
     if (hint > 1.f) steps.insert(steps.begin(), Step{hint + 30.f, 700});  // the place's own height (a waypoint's) first
+    game::settleDeletes();
     hold(e);
     float cand = 0.f;
     bool have = false;

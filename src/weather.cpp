@@ -292,10 +292,23 @@ void snowOn(int level) {
     else if (g_wind == 5) { g_wind = 0; MISC::SET_WIND_SPEED(-1.0f); }
 }
 
+int g_rainWeather = -1;  // the weather Rain chose; a later pick of yours is left alone
 void setRain(int i) {
     if (i < 0 || i >= int(sizeof kRainMods / sizeof kRainMods[0])) return;
     if (g_snow) snowOff();
     g_rain = i;
+    // The modules only set how much falls in a weather that rains (seen in game: on a clear day nothing came down), so a dry
+    // weather is swapped for a rainy one, and handed back with Weather Decides.
+    static const char* const kRainWeather[] = {nullptr, nullptr, "am_drizzle", "am_rain", "am_rain", "am_heavyrain"};
+    const std::string cur = g_cur >= 0 ? kTypes[g_cur].id : "";
+    const bool wet = cur.find("rain") != std::string::npos || cur.find("drizzle") != std::string::npos || cur.find("thunder") != std::string::npos || cur.find("tropical") != std::string::npos;
+    if (kRainWeather[i] && (!wet || g_cur == g_rainWeather)) {
+        const int w = indexOf(kRainWeather[i]);
+        if (w >= 0) apply(w), g_rainWeather = w;
+    } else if (i == 0 && g_rainWeather >= 0) {
+        if (g_cur == g_rainWeather) releaseWeather();
+        g_rainWeather = -1;
+    }
     if (kRainMods[i]) tcSet(kRainMods[i], 1.f);
     else tcClear();
 }
@@ -415,10 +428,9 @@ void addItems(int menu) {
                     if (g_keep && g_cur < 0) apply(g_main.empty() ? 0 : g_main[size_t(g_sel)]);
                 })
         .list("Rain", &g_rain, std::vector<std::string>(std::begin(kRainNames), std::end(kRainNames)),
-              "Rain on top of any weather, through the game's own rain modules. Weather Decides hands it back. Rain "
+              "How hard it rains. On a dry day it also brings rainy weather. Weather Decides hands it back. Rain "
               "and Snow take turns.",
               [] { setRain(g_rain); })
-        .exp()
         .list("Wind", &g_wind, std::vector<std::string>(std::begin(kWindNames), std::end(kWindNames)),
               "Wind speed: trees, flags, waves. Weather Decides hands it back.",
               [] { MISC::SET_WIND_SPEED(kWind[g_wind]); })
@@ -426,9 +438,7 @@ void addItems(int menu) {
               "GTA VI has no falling snow of its own: this is its hail effect (white flakes falling) on a rainy sky, "
               "with the game's snow level for snow on cars and specks on the grass. Off goes back to the weather before.",
               [] { if (g_snowSel) snowOn(g_snowSel); else snowOff(); })
-        .exp()
         .action("Snow Day", "Heavy snow, straight away.", [] { snowOn(4); })
-        .exp()
         .action("Lightning Strike", "A lightning flash and thunder, now.", [] { MISC::FORCE_LIGHTNING_FLASH(); })
         .action("Back to Normal Weather", "Hands the weather, rain, wind and snow back to the game.", [] { backToNormal(); })
         .info("Current Weather", "What the game shows now (previous -> next while it changes).", [] {

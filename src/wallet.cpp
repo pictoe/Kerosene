@@ -133,13 +133,7 @@ bool g_faulted = false;
 std::string g_why;
 
 bool readable(uint64_t p, size_t n) {
-    if (p < 0x10000 || p + n < p) return false;
-    MEMORY_BASIC_INFORMATION mi;
-    for (uint64_t q = p & ~0xFFFull; q < p + n; q += 0x1000)
-        if (!VirtualQuery(reinterpret_cast<void*>(q), &mi, sizeof(mi)) || mi.State != MEM_COMMIT ||
-            (mi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || !(mi.Protect & 0xEE))
-            return false;
-    return true;
+    return util::memReadable(p, n);
 }
 bool writable(uint64_t p, size_t n) {
     if (p < 0x10000 || p + n < p) return false;
@@ -545,6 +539,188 @@ Result credit(const Ped& who, int64_t amount, int64_t* beforeOut, int64_t* after
     return Result::Unconfirmed;
 }
 
+// ---- Owning an item: what a purchase leaves behind, one item filed under a container (a character's wardrobe) in the inventory.
+// The same five steps as the game's own pay call above (kPayRva's body at 0x2EC47E0): open a transaction on the inventory's
+// query, build an "add item" step with the container and slot, queue it, commit. Own byte checks; a fault turns the wallet off.
+namespace {
+constexpr uint64_t kTxNewRva = 0x02EC2410;      // tx* (query*, uint32 reason, uint8 flags, uint32 0)
+constexpr uint64_t kAddStepRva = 0x02EBA520;    // void (step*, uint32 item, int64 count, const guid* container, uint32 slot, uint8 0, uint32 reason, const guid* itemGuid, void* 0, uint8 1)
+constexpr uint64_t kTxStepRva = 0x015A4F20;     // bool (tx*, const step*, uint8 0)
+constexpr uint64_t kStepFreeRva = 0x00BFE920;   // void (step*)
+constexpr uint64_t kTxCommitRva = 0x00DAABA0;   // void (query*, uint32* id, tx**)
+constexpr uint64_t kNoGuidRva = 0x0ABB6900;     // guid: "none" (the game makes a new one)
+constexpr uint64_t kTxStepsOff = 0x16C;         // uint32: steps queued
+constexpr uint32_t kOwnReason = 0xE4DF46D5u;    // joaat("default")
+const Sig kOwnSigs[] = {
+    {uint32_t(kTxNewRva), {0x48, 0x83, 0xEC, 0x28, 0x89, 0xD0, 0x48, 0x8D, 0x54, 0x24, 0x27, 0x44}},
+    {uint32_t(kAddStepRva), {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x48}},
+    {uint32_t(kTxStepRva), {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x18, 0x02, 0x00, 0x00}},
+    {uint32_t(kStepFreeRva), {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48}},
+    {uint32_t(kTxCommitRva), {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xD6, 0x49, 0x8B}},
+};
+using TxNewFn = uint64_t(__fastcall*)(uint64_t query, uint32_t reason, uint8_t flags, uint32_t zero);
+using AddStepFn = void(__fastcall*)(void* step, uint32_t item, int64_t count, const void* container, uint32_t slot, uint8_t zero, uint32_t reason,
+                                    const void* itemGuid, void* none, uint8_t one);
+using TxStepFn = uint8_t(__fastcall*)(uint64_t tx, const void* step, uint8_t flags);
+using StepFreeFn = void(__fastcall*)(void* step);
+using TxCommitFn = void(__fastcall*)(uint64_t query, uint32_t* id, uint64_t* tx);
+using TxDeleteFn = void(__fastcall*)(uint64_t tx, uint32_t free);
+
+// 0 committed, 1 inventory not ready, 2 no transaction, 3 fault, 4 step refused, 5 commit refused.
+// Where the game itself would file the item (0x8F8C70): up to 4 entries of 0x38 bytes {container guid, ..., +20 count, +30 slot}. -1: fault.
+constexpr uint64_t kPlaceRva = 0x008F8C70;
+using PlaceFn = bool(__fastcall*)(uint64_t query, uint32_t item, int64_t count, void* out, const void* def, const void* none);
+int guardedPlace(const Purse& p, uint32_t item, uint8_t* entries /* 4 * 0x38 */) {
+    __try {
+        alignas(16) uint8_t out[0x400] = {};
+        *reinterpret_cast<uint64_t*>(out) = 4;
+        *reinterpret_cast<uint8_t**>(out + 8) = out + 0x10;
+        if (!reinterpret_cast<PlaceFn>(g_base + kPlaceRva)(p.query, item, 1, out, nullptr, nullptr)) return 0;
+        const uint32_t n = std::min<uint32_t>(*reinterpret_cast<uint32_t*>(out + 4), 4);
+        memcpy(entries, *reinterpret_cast<uint8_t**>(out + 8), n * 0x38);
+        return int(n);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+uint64_t g_ownTx = 0, g_ownStep = 0;  // the last transaction and its first step, for the status readout
+int guardedOwn(const Purse& p, uint32_t item, const uint64_t container[2], uint32_t slot, uint32_t reason) {
+    __try {
+        if (!reinterpret_cast<ReadyFn>(g_base + kReadyRva)(p.id, p.storage)) return 1;
+        const uint32_t none = *reinterpret_cast<const uint32_t*>(g_base + kNoTransactionRva);
+        uint64_t tx = reinterpret_cast<TxNewFn>(g_base + kTxNewRva)(p.query, reason, 0, 0);
+        if (!tx) return 2;
+        alignas(16) uint8_t step[0x400] = {};  // the game's own is 0x1E8
+        alignas(16) uint64_t parent[2] = {container[0], container[1]};
+        alignas(16) uint64_t fresh[2];
+        memcpy(fresh, reinterpret_cast<const void*>(g_base + kNoGuidRva), 16);
+        reinterpret_cast<AddStepFn>(g_base + kAddStepRva)(step, item, 1, parent, slot, 0, reason, fresh, nullptr, 1);
+        reinterpret_cast<TxStepFn>(g_base + kTxStepRva)(tx, step, 0);
+        reinterpret_cast<StepFreeFn>(g_base + kStepFreeRva)(step);
+        if (!*reinterpret_cast<const uint32_t*>(tx + kTxStepsOff)) {
+            (*reinterpret_cast<TxDeleteFn* const*>(tx))[3](tx, 1);
+            return 4;
+        }
+        uint32_t id = none;
+        g_ownTx = tx;
+        g_ownStep = **reinterpret_cast<uint64_t* const*>(tx + 0x170);
+        reinterpret_cast<TxCommitFn>(g_base + kTxCommitRva)(p.query, &id, &tx);
+        return id != none ? 0 : 5;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 3;
+    }
+}
+}  // namespace
+
+// Lab: every place the game would file an item, as text.
+std::string placesOf(const Ped& story, uint32_t item) {
+    std::string w;
+    Purse p;
+    if (g_faulted || !creditSupported(&w) || !guardedPurse(story, &p) || !p.inventory || !readable(p.query, 8)) return "can't ask " + w;
+    uint8_t place[4 * 0x38] = {};
+    const int n = guardedPlace(p, item, place);
+    std::string out = util::fmt("%d places", n);
+    for (int i = 0; i < n; ++i) {
+        uint64_t q[7];
+        memcpy(q, place + i * 0x38, 0x38);
+        out += util::fmt(" | container %016llX%016llX slot %08X count %lld more %016llX%016llX", (unsigned long long)((q[0] >> 32) | (q[0] << 32)), (unsigned long long)((q[1] >> 32) | (q[1] << 32)),
+                         uint32_t(q[6]), (long long)q[4], (unsigned long long)q[2], (unsigned long long)q[3]);
+    }
+    return out;
+}
+
+uint32_t slotFor(const Ped& story, uint32_t item, const uint64_t scriptGuid[2], int* places) {
+    const uint64_t container[2] = {(scriptGuid[0] >> 32) | (scriptGuid[0] << 32), (scriptGuid[1] >> 32) | (scriptGuid[1] << 32)};
+    std::string w;
+    if (places) *places = -1;
+    if (g_faulted || !item || !creditSupported(&w)) return 0;
+    Purse p;
+    if (!guardedPurse(story, &p) || !p.inventory || !readable(p.query, 8)) return 0;
+    uint8_t place[4 * 0x38] = {};
+    const int n = guardedPlace(p, item, place);
+    if (places) *places = n;
+    for (int i = 0; i < n; ++i)
+        if (memcmp(place + i * 0x38, container, 16) == 0) {
+            uint32_t slot;
+            memcpy(&slot, place + i * 0x38 + 0x30, 4);
+            return slot;
+        }
+    return 0;
+}
+
+// Does the lead being played own it? 1 yes, 0 no, -1 can't tell. Asks only: an owned one is named in the game's answer.
+int ownsIt(const Ped& story, uint32_t item) {
+    std::string w;
+    Purse p;
+    if (g_faulted || !creditSupported(&w) || !guardedPurse(story, &p) || !p.inventory || !readable(p.query, 8)) return -1;
+    uint8_t place[4 * 0x38] = {};
+    if (guardedPlace(p, item, place) < 1) return -1;
+    uint64_t q[7];
+    memcpy(q, place, 0x38);
+    return (q[2] | q[3]) ? 1 : 0;
+}
+
+// Owns an item in the place the game itself picks for it (a gun goes in the character's arsenal). 1 added, 0 not, 2 owned already.
+int ownWhereItGoes(const Ped& story, uint32_t item, std::string* why, uint32_t reason) {
+    std::string w;
+    if (!why) why = &w;
+    if (g_faulted) { *why = text(Result::Faulted); return 0; }
+    if (!creditSupported(why)) return 0;
+    Purse p;
+    if (!item || !guardedPurse(story, &p) || !p.inventory || !readable(p.query, 8)) { *why = text(Result::NoOwnWallet); return 0; }
+    uint8_t place[4 * 0x38] = {};
+    const int n = guardedPlace(p, item, place);
+    if (n < 1) { *why = "the game has no place for it"; return 0; }
+    uint64_t q[7];
+    memcpy(q, place, 0x38);
+    if (int64_t(q[4]) < 1) { *why = "owned already"; return 2; }  // no room for another: the same item is named in q[2], q[3]
+    const uint64_t container[2] = {(q[0] >> 32) | (q[0] << 32), (q[1] >> 32) | (q[1] << 32)};
+    return ownItem(story, item, container, uint32_t(q[6]), why, reason) ? 1 : 0;
+}
+
+bool ownItem(const Ped& story, uint32_t item, const uint64_t scriptGuid[2], uint32_t slot, std::string* why, uint32_t reason) {
+    // The script natives hand a GUID over with the two 32-bit halves of each 64-bit part swapped from how the engine keeps it.
+    const uint64_t container[2] = {(scriptGuid[0] >> 32) | (scriptGuid[0] << 32), (scriptGuid[1] >> 32) | (scriptGuid[1] << 32)};
+    std::string w;
+    if (!why) why = &w;
+    if (g_faulted) { *why = text(Result::Faulted); return false; }
+    if (!creditSupported(why)) return false;
+    for (const Sig& s : kOwnSigs) {
+        uint8_t now[12] = {};
+        if (!peek(g_base + s.rva, now, 12) || memcmp(now, s.b, 12) != 0) { *why = util::fmt("the bytes at RVA %08X don't match", s.rva); return false; }
+    }
+    if (!item || !slot || !(container[0] | container[1])) { *why = "no item, slot or container"; return false; }
+    Purse p;
+    if (!guardedPurse(story, &p)) { faulted("finding the story character's inventory"); *why = text(Result::Faulted); return false; }
+    if (!p.inventory || !readable(p.query, 8)) { *why = text(Result::NoOwnWallet); return false; }
+    uint8_t place[4 * 0x38] = {};
+    const int places = guardedPlace(p, item, place);
+    util::log("wallet: own %08X reason %08X: the game's own places: %d; asked container %016llX%016llX slot %08X", item, reason, places,
+              (unsigned long long)container[0], (unsigned long long)container[1], slot);
+    for (int i = 0; i < places; ++i) {
+        uint64_t q[7];
+        memcpy(q, place + i * 0x38, 0x38);
+        util::log("wallet:   place %d: container %016llX%016llX | %016llX %016llX | count %lld | %016llX | slot %08X %08X", i, (unsigned long long)q[0], (unsigned long long)q[1],
+                  (unsigned long long)q[2], (unsigned long long)q[3], (long long)q[4], (unsigned long long)q[5], uint32_t(q[6]), uint32_t(q[6] >> 32));
+    }
+    bool agrees = false;
+    for (int i = 0; i < places; ++i)
+        agrees |= memcmp(place + i * 0x38, container, 16) == 0 && memcmp(place + i * 0x38 + 0x30, &slot, 4) == 0;
+    if (!agrees) { *why = "the game would file it somewhere else: not tried"; return false; }
+    const int r = guardedOwn(p, item, container, slot, reason);
+    for (int i = 0; r == 0 && i < 4; ++i) {
+        uint32_t t[6] = {}, st[6] = {};
+        const bool a = peek(g_ownTx + 0xE4, t, 24), b = peek(g_ownStep + 0xE4, st, 24);
+        util::log("wallet:   +%d ms tx %s %08X %08X %08X %08X %08X %08X | step %s %08X %08X %08X %08X %08X %08X", i * 100, a ? "ok" : "--", t[0], t[1], t[2], t[3], t[4], t[5],
+                  b ? "ok" : "--", st[0], st[1], st[2], st[3], st[4], st[5]);
+        WAIT(100);
+    }
+    if (r == 3) faulted("adding an item");
+    static const char* const kSaid[] = {"committed", "the inventory isn't ready yet", "no transaction", "the game code faulted", "the add step was refused", "the commit was refused"};
+    *why = kSaid[r];
+    return r == 0;
+}
+
 #else  // the simulator, and builds that aren't MSVC: nothing to call
 bool supported(std::string* why) {
     if (why) *why = "needs the MSVC build on Windows";
@@ -558,6 +734,11 @@ Result set(int64_t, int64_t*, int64_t*, Bucket) { return Result::Unsupported; }
 bool creditSupported(std::string* why) { return supported(why); }
 Result cashOf(const Ped&, int64_t*) { return Result::Unsupported; }
 Result credit(const Ped&, int64_t, int64_t*, int64_t*) { return Result::Unsupported; }
+bool ownItem(const Ped&, uint32_t, const uint64_t[2], uint32_t, std::string* why, uint32_t) { return supported(why); }
+std::string placesOf(const Ped&, uint32_t) { return ""; }
+int ownsIt(const Ped&, uint32_t) { return -1; }
+int ownWhereItGoes(const Ped&, uint32_t, std::string* why, uint32_t) { supported(why); return 0; }
+uint32_t slotFor(const Ped&, uint32_t, const uint64_t[2], int* places) { if (places) *places = -1; return 0; }
 #endif
 
 }  // namespace wallet

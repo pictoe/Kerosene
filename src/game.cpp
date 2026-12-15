@@ -596,13 +596,15 @@ void transformTick(double now) {
 }
 
 // ---- deletion -------------------------------------------------------------------------------------
+static double g_vehDeleted = -1;
 bool deleteEntity(Entity& e) {
     if (!exists(e)) { e = Entity{}; return true; }
     if (e == me()) return false;  // never the player
     ENTITY::SET_ENTITY_AS_MISSION_ENTITY(e, TRUE, TRUE);
     Entity ref = e;  // the DELETE_* natives take the address of a reference and clear it
     if (ENTITY::IS_ENTITY_A_PED(ref)) PED::DELETE_PED(reinterpret_cast<Any>(&ref));
-    else if (ENTITY::IS_ENTITY_A_VEHICLE(ref)) VEHICLE::DELETE_VEHICLE(reinterpret_cast<Any>(&ref));
+    else if (ENTITY::IS_ENTITY_A_VEHICLE(ref)) g_vehDeleted = util::now(), VEHICLE::DELETE_VEHICLE(reinterpret_cast<Any>(&ref));
+    else if (ENTITY::IS_ENTITY_AN_OBJECT(ref)) OBJECT::DELETE_OBJECT(reinterpret_cast<Any>(&ref));
     else ENTITY::DELETE_ENTITY(reinterpret_cast<Any>(&ref));
     if (ENTITY::DOES_ENTITY_EXIST(e)) {
         ref = e;  // second try through the generic native
@@ -611,6 +613,27 @@ bool deleteEntity(Entity& e) {
     bool gone = !ENTITY::DOES_ENTITY_EXIST(e);
     if (gone) e = Entity{};
     return gone;
+}
+
+// Worker fiber. Moving the player in the same moment a car they sat in is deleted crashes the game (the game still works on the
+// seat; 3 of 3 in the lab, 2026-12-14): a move waits until half a second after the last car went.
+void settleDeletes() {
+    while (g_vehDeleted >= 0 && util::now() - g_vehDeleted < 0.5) WAIT(0);
+}
+// Worker fiber. Deletes a vehicle, the player out of it first. True once it's gone.
+bool deleteVehicle(Entity v) {
+    if (!exists(v)) return true;
+    if (vehicle() == v) {
+        TASK::CLEAR_PED_TASKS_IMMEDIATELY(me(), FALSE, FALSE);
+        const double t = util::now();
+        while (vehicle() == v && util::now() - t < 1.0) WAIT(0);
+        WAIT(200);
+    }
+    Entity d = v;
+    deleteEntity(d);
+    const double t = util::now();
+    while (exists(v) && util::now() - t < 1.5) WAIT(0);  // the game takes it away a moment later
+    return !exists(v);
 }
 
 // ---- creation ---------------------------------------------------------------------------------------
@@ -698,13 +721,7 @@ Ped recentAimedPed(double maxAge) {
 // If the array isn't there (another build), the scan falls back to GET_CLOSEST_* sampled on a ring.
 namespace {
 bool readablePtr(uint64_t p, size_t n) {
-    if (p < 0x10000 || p + n < p) return false;
-    MEMORY_BASIC_INFORMATION mi;
-    for (uint64_t q = p & ~0xFFFull; q < p + n; q += 0x1000)
-        if (!VirtualQuery(reinterpret_cast<void*>(q), &mi, sizeof(mi)) || mi.State != MEM_COMMIT ||
-            (mi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || !(mi.Protect & 0xEE))
-            return false;
-    return true;
+    return util::memReadable(p, n);
 }
 
 template <typename Fill, typename Accept>

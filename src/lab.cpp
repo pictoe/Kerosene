@@ -65,6 +65,9 @@
 //   bg spawn N | bg state | bg dismiss | bg enemy [N] [armed] | bg jump M   bodyguards (see the bg branch below)
 //   bg trace [on|off]        log each guard's fight every 2 s (bg fight: our target, the game's target, firing, in that fight)
 #include "kerosene.h"
+#include <map>
+#include <fstream>
+#include <set>
 
 #ifndef _WIN32
 namespace lab { void tick(double) {} }  // the simulator has no window, input or files to watch
@@ -75,6 +78,7 @@ FILETIME g_stamp{};
 double g_nextCheck = 0;
 Ped g_lastPed;
 Vehicle g_lastVeh;  // vcreate
+std::vector<Vehicle> g_labVehs;  // every vcreate, for vdelete
 alignas(16) uint64_t g_last[8] = {};  // the last inventory GUID found
 
 uint64_t g_bufs[4][64];
@@ -102,6 +106,7 @@ Entity entityArg(const std::string& s) {
 }
 
 // ---- minimap blips research ----
+std::vector<Entity> g_labObjs;
 struct LabBlip { int id = 0; Entity e; bool coords = false; Vector3 at; };
 std::vector<LabBlip> g_blips;  // every blip the lab made, so blipclear can take them all away
 constexpr size_t kMaxLabBlips = 64;
@@ -262,15 +267,85 @@ void run(const std::vector<std::string>& lines) {
             const double end = util::now() + parseU64(arg(1)) / 1000.0;
             while (util::now() < end) WAIT(0);
         } else if (cmd == "state") logState(arg(1).empty() ? "state" : arg(1).c_str());
+        else if (cmd == "vnear") {  // vnear [N]: the vehicles near you with their parts; with N, that one is $veh from now on
+            const std::vector<Vehicle> l = game::vehiclesNear(game::me(), 64);
+            for (size_t i = 0; i < l.size(); ++i) {
+                vmods::Info in;
+                std::vector<vmods::Part> pl;
+                if (vmods::inspect(l[i], &in)) vmods::parts(in, &pl);
+                uint32_t sum = 0;
+                for (const vmods::Part& q : pl) sum += q.hash * 2654435761u;
+                const Vector3 c = game::coords(l[i]);
+                util::log("lab: vnear %zu %s %llX:%llX pop %u kit %08X parts %zu sum %08X at (%.1f, %.1f, %.1f)%s", i, peds::nameOf(game::modelOf(l[i])).c_str(), (unsigned long long)l[i].a,
+                          (unsigned long long)l[i].b, unsigned(ENTITY::GET_ENTITY_POPULATION_TYPE(l[i])), vmods::kit(in), pl.size(), sum, c.x, c.y, c.z, game::spawnedByKerosene(l[i]) ? " ours" : "");
+            }
+            if (!arg(1).empty() && parseU64(arg(1)) < l.size()) g_lastVeh = l[size_t(parseU64(arg(1)))];
+        }
+        else if (cmd == "vdelete") {  // vdelete: every vcreate car goes (you step out first)
+            int n = 0;
+            for (Vehicle& c : g_labVehs) n += game::exists(c) && game::deleteVehicle(c);
+            util::log("lab: vdelete: %d of %zu", n, g_labVehs.size());
+            g_labVehs.clear();
+        }
         else if (cmd == "vcreate") {  // vcreate MODEL: a vehicle 6 m ahead, kept as $veh (name or 0x key)
             const uint64_t key = arg(1) == "myveh" ? game::modelOf(game::vehicle()) : modelArg(arg(1).empty() ? "cheetah2" : arg(1));
             const bool loaded = game::loadModel(key, 5000);
             Vehicle v;
             const bool ok = game::createVehicle(key, game::offset(game::me(), 0.f, 8.f, 0.5f), game::heading(game::me()), &v);
             game::releaseModel(key);
-            if (ok) g_lastVeh = v;
+            if (ok) g_lastVeh = v, g_labVehs.push_back(v);
             util::log("lab: vcreate %016llX loaded %d -> %s %llX:%llX", (unsigned long long)key, loaded ? 1 : 0, ok ? "ok" : "FAILED",
                       (unsigned long long)v.a, (unsigned long long)v.b);
+        }
+        else if (cmd == "launch") {  // launch E MPS MS [f]: along its own nose, speed set every frame (or f: one push of that strength), then how fast it really went
+            const Entity e = entityArg(arg(1));
+            const float mps = float(atof(arg(2).c_str())), h = game::heading(e), x = -std::sin(h) * mps, y = std::cos(h) * mps;
+            const double until = util::now() + atof(arg(3).c_str()) / 1000.0;
+            const Vector3 from = game::coords(e);
+            PHYSICS::ACTIVATE_PHYSICS(e);
+            if (arg(4) == "f") ENTITY::APPLY_FORCE_TO_ENTITY(e, 1, game::vec(x, y, 0), game::vec(0, 0, 0), 0, FALSE, TRUE, TRUE, FALSE, TRUE);
+            float top = 0;
+            while (util::now() < until) {
+                if (arg(4) != "f") ENTITY::SET_ENTITY_VELOCITY(e, game::vec(x, y, 0));
+                WAIT(0);
+                top = std::max(top, ENTITY::GET_ENTITY_SPEED(e));
+            }
+            const Vector3 to = game::coords(e);
+            util::log("lab: launch %s %.1f: top %.2f m/s, moved %.2f m", arg(4) == "f" ? "force" : "speed", mps, top, std::hypot(to.x - from.x, to.y - from.y));
+        }
+        else if (cmd == "creature") {  // creature spawn MODEL [AHEAD] | mode 0-3 | act CLIP | remove | state
+            std::string why;
+            if (arg(1) == "spawn") util::log("lab: creature %s", creatures::spawn(arg(2), arg(2), float(atof(arg(3).c_str())), &why) ? "ok" : why.c_str());
+            else if (arg(1) == "mode") creatures::mode(atoi(arg(2).c_str()));
+            else if (arg(1) == "act") creatures::act(arg(2));
+            else if (arg(1) == "remove") creatures::removeAll();
+            else if (arg(1) == "anchor") g_lastVeh = creatures::body();  // carcam follows it
+            util::log("lab: creature: %s", creatures::state().c_str());
+        }
+        else if (cmd == "ocreate") {  // ocreate MODEL [AHEAD] [UP] [freeze]: a prop ahead of you, kept as $veh; odelete: take them all away
+            const uint64_t key = modelArg(arg(1));
+            const bool valid = STREAMING::IS_MODEL_VALID(key) != FALSE, loaded = game::loadModel(key, 8000);
+            Entity o;
+            std::string why;
+            const float ahead = arg(2).empty() ? 3.f : float(atof(arg(2).c_str())), up = float(atof(arg(3).c_str()));
+            const bool ok = vspawn::object(key, game::offset(game::me(), 0.f, ahead, up), &o, &why);
+            game::releaseModel(key);
+            if (ok) {
+                ENTITY::SET_ENTITY_VISIBLE(o, TRUE);
+                ENTITY::SET_ENTITY_HEADING(o, game::heading(game::me()));
+                if (arg(4) == "freeze") ENTITY::FREEZE_ENTITY_POSITION(o, TRUE);
+                g_lastVeh = o;
+                g_labObjs.push_back(o);
+            }
+            const Vector3 c = ok ? game::coords(o) : Vector3{};
+            util::log("lab: ocreate %s %016llX valid %d loaded %d -> %s %s at (%.2f, %.2f, %.2f)", arg(1).c_str(), (unsigned long long)key, valid ? 1 : 0,
+                      loaded ? 1 : 0, ok ? "ok" : "FAILED", why.c_str(), c.x, c.y, c.z);
+        }
+        else if (cmd == "odelete") {
+            int n = 0;
+            for (Entity o : g_labObjs) n += game::deleteEntity(o) ? 1 : 0;
+            util::log("lab: odelete %d of %d", n, int(g_labObjs.size()));
+            g_labObjs.clear();
         }
         else if (cmd == "weather") weather::applyName(arg(1));  // weather NAME: a weather type (id or menu label)
         else if (cmd == "wstate") weather::logState(arg(1).empty() ? "state" : arg(1).c_str());
@@ -564,8 +639,18 @@ void run(const std::vector<std::string>& lines) {
             // what Take Off Everything does, with its result
             std::vector<uint32_t> cats;
             std::string why;
+            if (arg(1) == "off") {  // mped off ITEM: one piece off by its item (RemoveMetaPedItem), any piece
+                const bool ok = metaped::removeItem(game::me(), uint32_t(parseU64(arg(2))), &why);
+                util::log("lab: mped off %s: %s %s", arg(2).c_str(), ok ? "sent" : "failed", why.c_str());
+                continue;
+            }
             if (!metaped::read(game::me(), &cats, &why)) { util::log("lab: mped: %s", why.c_str()); continue; }
             util::log("lab: mped %zu components: %s", cats.size(), metaped::list(cats).c_str());
+            if (arg(1) == "redress") {  // mped redress: the game dresses them from its own record, as after a purchase
+                std::string why;
+                util::log("lab: mped redress: %s %s", metaped::dress(game::basePed(), {}, &why) ? "asked" : "no", why.c_str());
+                continue;
+            }
             if (arg(1) == "items") {
                 // mped items: every piece with its item, category and the key Kerosene reads from the game's record of it
                 // (0.10.0, issue #1: checks the record layout behind Put Clothes Back and outfits on any ped)
@@ -647,14 +732,227 @@ void run(const std::vector<std::string>& lines) {
                 WAIT(500);
                 report("after");
             }
+        } else if (cmd == "row" || cmd == "rowright") {  // rowright: Right instead of A
+            // row TEXT: press the row of the open menu page whose name is (or starts with) TEXT, as A would; row < goes back, row ! opens
+            // the menu on Vehicle Options' page. shopcar: the last vcreate counts as your car.
+            std::string want;
+            for (int i = 1; !arg(i).empty(); ++i) want += (i > 1 ? " " : "") + arg(i);
+            vshop::testCar(g_lastVeh);
+            if (want == "<") { if (ui::isOpen()) ui::pop(); continue; }
+            if (!ui::isOpen()) ui::open();
+            if (want == "!") { while (ui::isOpen()) ui::pop(); ui::open(); while (ui::isOpen() && ui::get(ui::currentMenu()).title != "Main Menu") ui::pop(); if (!ui::isOpen()) ui::open(); continue; }
+            int found = -1;
+            ui::Menu& m = ui::get(ui::currentMenu());
+            for (size_t i = 0; i < m.items.size() && found < 0; ++i) if (m.items[i].label == want) found = int(i);
+            for (size_t i = 0; i < m.items.size() && found < 0; ++i) if (m.items[i].label.rfind(want, 0) == 0) found = int(i);
+            if (found < 0) {
+                std::string l;
+                for (size_t i = 0; i < m.items.size() && i < 40; ++i) l += " [" + m.items[i].label + (m.items[i].value ? " = " + m.items[i].value() : "") + "]";
+                util::log("lab: row %s: not on the page \"%s\" (%zu rows):%s", want.c_str(), m.title.c_str(), m.items.size(), l.c_str());
+                continue;
+            }
+            const ui::Item it = m.items[size_t(found)];
+            if (cmd == "rowright") {
+                if (it.onRight) it.onRight();
+                util::log("lab: row %s: Right (%s)", it.label.c_str(), it.onRight ? it.rightHint.c_str() : "nothing there");
+                continue;
+            }
+            if (it.b) *it.b = !*it.b;
+            if (it.fn) it.fn();
+            if (it.type == ui::Type::Link) ui::push(it.target);
+            util::log("lab: row %s pressed; page \"%s\", %zu rows", it.label.c_str(), ui::get(ui::currentMenu()).title.c_str(), ui::get(ui::currentMenu()).items.size());
+        } else if (cmd == "rowset") {  // rowset LABEL=VALUE: give a row of the open page a value (a number, or a list's option text), as scrolling to it would
+            std::string all;
+            for (int i = 1; !arg(i).empty(); ++i) all += (i > 1 ? " " : "") + arg(i);
+            const size_t eq = all.find('=');
+            const std::string name = all.substr(0, eq), val = eq == std::string::npos ? "" : all.substr(eq + 1);
+            bool hit = false;
+            for (ui::Item& r : ui::get(ui::isOpen() ? ui::currentMenu() : (ui::open(), ui::currentMenu())).items) {
+                if (r.label.rfind(name, 0) != 0) continue;
+                const ui::Item it = r;
+                if (it.b) *it.b = atoi(val.c_str()) != 0;
+                else if (it.f) *it.f = float(atof(val.c_str()));
+                else if (it.i) {
+                    int v = atoi(val.c_str());
+                    for (size_t k = 0; k < it.opts.size(); ++k) if (it.opts[k] == val) v = int(k);
+                    *it.i = v;
+                }
+                if (it.fn) it.fn();
+                util::log("lab: rowset %s = %s", it.label.c_str(), val.c_str());
+                hit = true;
+                break;
+            }
+            if (!hit) util::log("lab: rowset: no row %s on \"%s\"", name.c_str(), ui::get(ui::currentMenu()).title.c_str());
+        } else if (cmd == "count") {  // count [R]: people and vehicles within R, how fast they go, how far the people are on average
+            const float r = arg(1).empty() ? 150.f : float(atof(arg(1).c_str()));
+            world::labCount(r);
+        } else if (cmd == "zwatch") {  // zwatch [DROP] [jump]: $ped's height over 3 s, after lifting them DROP m or telling them to jump
+            const Entity p = arg(2) == "car" ? Entity(g_lastVeh) : arg(3) == "me" ? Entity(game::me()) : Entity(g_lastPed);
+            if (!game::exists(p)) { util::log("lab: zwatch: no $ped / $veh"); }
+            else {
+                Vector3 c = game::coords(p);
+                const float z0 = c.z, up = float(atof(arg(1).c_str()));
+                if (up > 0) { c.z += up; game::teleport(p, c); }
+                if (arg(2) == "jump") TASK::TASK_JUMP(p, TRUE);
+                if (arg(2) == "hop") animals::jump();
+                if (arg(2) == "climb") TASK::TASK_CLIMB(p, FALSE);
+                std::string line;
+                float top = -99;
+                int jumping = 0;
+                for (int i = 0; i < 60; ++i) {
+                    const float z = game::coords(p).z - z0;
+                    if (z > top) top = z;
+                    jumping += PED::IS_PED_JUMPING(p) != 0;
+                    if (i % 5 == 0) line += util::fmt(" %.2f", z);
+                    WAIT(50);
+                }
+                util::log("lab: zwatch top %.2f, jumping in %d of 60 samples, every 250 ms:%s", top, jumping, line.c_str());
+            }
+        } else if (cmd == "scens") {  // scens [R]: the scenario each person around is using, added to lab\\scens.tsv (hash, model, place)
+            const float r = arg(1).empty() ? 120.f : float(atof(arg(1).c_str()));
+            std::string out;
+            int n = 0, all = 0;
+            std::set<uint32_t> kinds;
+            for (const Ped& p : game::nearbyPeds(r, 200)) {
+                if (!game::exists(p)) continue;
+                ++all;
+                const uint32_t h = uint32_t(TASK::_GET_SCENARIO_POINT_TYPE_PED_IS_USING(p));
+                if (!h || h == 0xFFFFFFFFu) continue;
+                const Vector3 c = game::coords(p);
+                ++n, kinds.insert(h);
+                out += util::fmt("%08X\t%s\t%.1f\t%.1f\t%.1f\t%d\n", h, peds::nameOf(game::modelOf(p)).c_str(), c.x, c.y, c.z, PED::IS_PED_MALE(p) ? 1 : 0);
+            }
+            std::ofstream(util::dataDir() + L"lab\\scens.tsv", std::ios::app | std::ios::binary) << out;
+            util::log("lab: scens: %d of %d people use one, %zu kinds", n, all, kinds.size());
+        } else if (cmd == "npos") {  // npos AHEAD RIGHT TURN: $ped goes AHEAD m before you and RIGHT m to the side, facing your way plus TURN
+            if (!game::exists(g_lastPed)) util::log("lab: npos: no $ped");
+            else {
+                const float h = game::heading(game::me()) * 0.0174533f, f = float(atof(arg(1).c_str())), r = float(atof(arg(2).c_str()));
+                Vector3 c = game::coords(game::me());
+                c.x += -std::sin(h) * f + std::cos(h) * r;
+                c.y += std::cos(h) * f + std::sin(h) * r;
+                game::teleport(g_lastPed, c);
+                ENTITY::SET_ENTITY_HEADING(g_lastPed, game::heading(game::me()) + float(atof(arg(3).c_str())));
+                util::log("lab: npos (%.2f, %.2f, %.2f)", c.x, c.y, c.z);
+            }
+        } else if (cmd == "owners") {  // owners [R]: who made each person and vehicle around (population type, script), and how many police
+            const float r = arg(1).empty() ? 80.f : float(atof(arg(1).c_str()));
+            std::map<std::string, int> kinds;
+            int police = 0;
+            auto add = [&](const Entity& e, const char* what, bool cop) {
+                const uint32_t sc = uint32_t(ENTITY::GET_ENTITY_SCRIPT(e));
+                ++kinds[util::fmt("%s type %d script %08X%s%s", what, int(ENTITY::GET_ENTITY_POPULATION_TYPE(e)), sc,
+                                  ENTITY::IS_ENTITY_A_MISSION_ENTITY(e) ? " m" : "", game::spawnedByKerosene(e) ? " ours" : "")];
+                police += cop;
+            };
+            for (const Ped& p : game::nearbyPeds(r, 200)) {
+                if (!game::exists(p)) continue;
+                const std::string n = util::lower(peds::nameOf(game::modelOf(p)));
+                const bool cop = n.find("cop") != n.npos || n.find("police") != n.npos || n.find("sheriff") != n.npos || n.find("trooper") != n.npos || n.find("vcpd") != n.npos;
+                if (cop || arg(2) == "all") util::log("lab: owners: %s type %d script %08X %.0f m", n.c_str(), int(ENTITY::GET_ENTITY_POPULATION_TYPE(p)), uint32_t(ENTITY::GET_ENTITY_SCRIPT(p)), game::dist(game::coords(p), game::coords(game::me())));
+                add(p, "ped", cop);
+            }
+            for (const Vehicle& v : game::nearbyVehicles(r, 100)) if (game::exists(v)) add(v, "car", false);
+            std::string l;
+            for (const auto& [k, n] : kinds) l += util::fmt(" | %d %s", n, k.c_str());
+            util::log("lab: owners %.0f m: %d police%s", r, police, l.c_str());
+        } else if (cmd == "npcsel") {  // the NPC Inspector's ped = $ped
+            npc::select(g_lastPed);
+        } else if (cmd == "menudump") {  // every row of every menu page (pages are built as if opened) into lab\\menu.tsv
+            std::string out;
+            for (int i = 0; i < ui::count(); ++i) {
+                ui::Menu& m = ui::get(i);
+                if (m.rebuild) { m.items.clear(); m.rebuild(m); }
+                for (const ui::Item& it : m.items)
+                    out += util::fmt("%d\t%s\t", i, m.title.c_str()) + it.label + "\t" + std::to_string(int(it.type)) + "\t" + (it.badge == ui::Badge::NA ? "NA" : it.badge == ui::Badge::Exp ? "EXP" : "") + "\t" + (it.value ? it.value() : "") + "\t" + it.desc + "\n";
+            }
+            util::writeFile(util::dataDir() + L"lab\\menu.tsv", out);
+            util::log("lab: menudump: %d pages", ui::count());
+        } else if (cmd == "addlist") {
+            wardrobe::testAdd(arg(1));
+        } else if (cmd == "invdump") {  // the inventory tree into lab\inv.tsv
+            util::log("lab: invdump: %d items", wardrobe::dumpTree(game::basePed(), util::dataDir() + L"lab\\inv.tsv"));
+        } else if (cmd == "owngun") {  // owngun ITEM...: owned for good, where the game files it
+            for (int i = 1; !arg(i).empty(); ++i) { std::string why; const int r = wallet::ownWhereItGoes(game::basePed(), uint32_t(parseU64(arg(i))), &why, util::joaat("purchased")); util::log("lab: owngun %s: %d %s", arg(i).c_str(), r, why.c_str()); }
+        } else if (cmd == "ownguns") {
+            weapons::ownAll({});
+        } else if (cmd == "place") {  // place ITEM...: where the game would file each
+            for (int i = 1; !arg(i).empty(); ++i) util::log("lab: place %s: %s", arg(i).c_str(), wallet::placesOf(game::basePed(), uint32_t(parseU64(arg(i)))).c_str());
+        } else if (cmd == "places") {
+            wardrobe::testPlaces();
+        } else if (cmd == "carsweep") {
+            // carsweep FILE [WAIT ms]: fit every item of lab\FILE (one hash per line) in turn; lab\FILE.out says what each did
+            Vehicle v = game::vehicle();
+            if (!v.valid()) v = g_lastVeh;
+            auto fitted = [&] {
+                vmods::Info in;
+                std::vector<vmods::Part> l;
+                std::vector<uint32_t> o;
+                if (vmods::inspect(v, &in) && vmods::parts(in, &l)) for (const vmods::Part& p : l) o.push_back(p.hash);
+                std::sort(o.begin(), o.end());
+                return o;
+            };
+            const int ms = arg(2).empty() ? 60 : int(parseU64(arg(2)));
+            std::string out;
+            int n = 0, yes = 0, had = 0;
+            std::vector<uint32_t> before = fitted();
+            for (const std::string& l : util::readLines(util::dataDir() + L"lab\\" + util::toWide(arg(1)))) {
+                const uint32_t h = uint32_t(strtoul(util::trim(l).c_str(), nullptr, 16));
+                if (!h || !game::exists(v)) continue;
+                const bool already = std::binary_search(before.begin(), before.end(), h);
+                vshop::fit(v, h);
+                std::vector<uint32_t> after = before;
+                for (int t = 0; t < (already ? 1 : 10) && after == before; ++t) { WAIT(ms / 4); after = fitted(); }
+                const bool in = std::binary_search(after.begin(), after.end(), h);
+                ++n; had += already; yes += !already && (in || after != before);
+                out += util::fmt("%08X\t%s\n", h, already ? "already" : in ? "fitted" : after != before ? "changed" : "no");
+                before = after;
+            }
+            util::writeFile(util::dataDir() + L"lab\\" + util::toWide(arg(1)) + L".out", out);
+            util::log("lab: carsweep %s: %d items, %d took, %d were on already, %d did nothing", arg(1).c_str(), n, yes, had, n - yes - had);
+        } else if (cmd == "fit" || cmd == "unfit" || cmd == "carcam" || cmd == "carparts" || cmd == "carslot") {
+            // fit|unfit ITEM...: mod items on your car (or the last vcreate); carcam DEG DIST UP (DIST 0: off); carparts: the
+            // whole fitted list; carslot SLOT...
+            Vehicle v = game::vehicle();
+            if (!v.valid()) v = g_lastVeh;
+            if (!game::exists(v)) { util::log("lab: %s: no car", cmd.c_str()); continue; }
+            if (cmd == "carcam") vshop::cam(v, float(atof(arg(1).c_str())), float(atof(arg(2).c_str())), float(atof(arg(3).c_str())));
+            else if (cmd == "carslot") for (int i = 1; !arg(i).empty(); ++i) util::log("lab: carslot %s: %08X", arg(i).c_str(), vshop::inSlot(v, uint32_t(parseU64(arg(i)))));
+            else {
+                auto fitted = [&] {
+                    vmods::Info in;
+                    std::vector<vmods::Part> l;
+                    std::vector<uint32_t> o;
+                    if (vmods::inspect(v, &in) && vmods::parts(in, &l)) for (const vmods::Part& p : l) o.push_back(p.hash);
+                    return o;
+                };
+                auto text = [](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+                    std::string s;
+                    for (uint32_t h : a) if (std::find(b.begin(), b.end(), h) == b.end()) s += util::fmt(" %08X", h);
+                    return s.empty() ? std::string(" -") : s;
+                };
+                const std::vector<uint32_t> before = fitted();
+                if (cmd == "carparts") {
+                    vmods::Info in; vmods::inspect(v, &in);
+                    util::log("lab: carparts kit %08X: %zu", vmods::kit(in), before.size());
+                    for (size_t i = 0; i < before.size(); i += 16) util::log("lab: carparts%s", text(std::vector<uint32_t>(before.begin() + i, before.begin() + std::min(before.size(), i + 16)), {}).c_str());
+                    continue;
+                }
+                for (int i = 1; !arg(i).empty(); ++i) cmd == "fit" ? vshop::fit(v, uint32_t(parseU64(arg(i)))) : vshop::takeOff(v, uint32_t(parseU64(arg(i))));
+                WAIT(1200);
+                const std::vector<uint32_t> after = fitted();
+                util::log("lab: %s %s: %zu -> %zu parts, new%s, gone%s", cmd.c_str(), arg(1).c_str(), before.size(), after.size(), text(after, before).c_str(), text(before, after).c_str());
+            }
         } else if (cmd == "native") {
             // native 0xID args...: raw native call. me = player ped, veh = your vehicle (2 cells each), $r = the last result, &N = zeroed 256-byte buffer N, -N / 0xN / N = one cell
+            // me and veh call natives themselves, which would start this one over: read them first
+            const Entity me = game::me(), veh = game::vehicle();
             nativeInit(parseU64(arg(1)));
             std::string desc;
             for (int i = 2; !arg(i).empty(); ++i) {
                 const std::string a = arg(i);
-                if (a == "me" || a == "veh" || a == "$veh") {  // veh: the vehicle you're in, $veh: the last vcreate (two cells, like me)
-                    Entity p = a == "me" ? Entity(game::me()) : a == "$veh" ? Entity(g_lastVeh) : Entity(game::vehicle());
+                if (a == "me" || a == "veh" || a == "$veh" || a == "$ped") {  // veh: the vehicle you're in, $veh: the last vcreate (two cells, like me)
+                    Entity p = a == "me" ? me : a == "$ped" ? Entity(g_lastPed) : a == "$veh" ? Entity(g_lastVeh) : veh;
                     nativePush64(p.a);
                     nativePush64(p.b);
                 } else if (a == "$r") {  // the previous native's first result cell
@@ -700,6 +998,22 @@ void run(const std::vector<std::string>& lines) {
                 }
             MAP::_SET_MINIMAP_FOW_SHOULD_UPDATE(TRUE, h);
             util::log("lab: fow %08X (%s): %d reveals over a %.0f m square; open the pause map to look", h, n.c_str(), sent, 2 * r);
+        } else if (cmd == "mission") {  // mission skip|retry|restart|quit (restart and quit: twice)
+            const std::string w = arg(1);
+            if (w == "skip") mission::skip(); else if (w == "retry") mission::retry(); else if (w == "restart") mission::restart(); else if (w == "quit") mission::quit();
+        } else if (cmd == "bliplist") {  // bliplist [MAX]: every blip on the map (ids are small numbers), nearest first
+            const int top = arg(1).empty() ? 262144 : int(parseU64(arg(1)));
+            const Vector3 me = game::coords(game::me());
+            std::vector<std::pair<float, std::pair<int, Vector3>>> l;
+            for (int i = 0; i < top; ++i) {
+                if (i % 8192 == 8191) WAIT(0);
+                if (!HUD::DOES_BLIP_EXIST(i)) continue;
+                const Vector3 c = HUD::GET_BLIP_COORDS(i);
+                l.push_back({game::dist(c, me), {i, c}});
+            }
+            std::sort(l.begin(), l.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (const auto& b : l) util::log("lab: blip %d (%X) %.0f m at %.1f %.1f %.1f", b.second.first, b.second.first, b.first, b.second.second.x, b.second.second.y, b.second.second.z);
+            util::log("lab: bliplist %zu", l.size());
         } else if (cmd == "blip") {
             const std::string what = util::lower(arg(1));
             const uint32_t style = hashArg(arg(2));
@@ -946,6 +1260,10 @@ void run(const std::vector<std::string>& lines) {
             const uint32_t ch = uint32_t(parseU64(arg(1)));
             if (!arg(2).empty()) vh::invoke<void>(0x12E2F421D207632Dull, ch, uint32_t(parseU64(arg(2))));
             util::log("lab: pout %08X = %08X", ch, uint32_t(vh::invoke<int>(0x8213FCAC2369AA2Bull, ch)));
+        } else if (cmd == "homes" || cmd == "garage" || cmd == "tweaks" || cmd == "biz") {  // the 2026-12-14 features, one branch (nesting limit)
+            const std::string r = cmd == "homes" ? homes::lab(arg(1), arg(2)) : cmd == "garage" ? garage::lab(arg(1), arg(2))
+                                : cmd == "tweaks" ? tweaks::lab(arg(1), arg(2)) : biz::lab(arg(1), arg(2));
+            util::log("lab: %s: %s", cmd.c_str(), r.c_str());
         } else if (cmd == "story") {
             // story HASH [here]: log the story character's ped; "here" puts it 2 m in front of you, "back" returns it
             static Vector3 saved{};
@@ -988,6 +1306,82 @@ void run(const std::vector<std::string>& lines) {
             for (int i = 0; i < 20; ++i) WAIT(0);
             util::log("lab: %s %s %s count now %d", cmd.c_str(), ok ? "ok" : "FAILED", why.c_str(),
                       vh::invoke<int>(0x0368842118780FA2ull, inv, uint32_t(parseU64(arg(1))), FALSE));
+        } else if (cmd == "pgive") {
+            // pgive ITEM SLOT [C3] [C5]: give Lucia an item with her wardrobe's GUID as the block's first 16 bytes
+            wardrobe::Contents c;
+            std::string why;
+            const uint32_t item = uint32_t(parseU64(arg(1)));
+            if (!wardrobe::load(game::basePed(), &c, &why, 0)) { util::log("lab: pgive: %s", why.c_str()); continue; }
+            memcpy(vspawn::g_giveParent, c.wardrobe, 16);
+            const size_t had = c.items.size();
+            const bool ok = vspawn::giveItemRaw(game::basePed(), item, arg(3).empty() ? 1ull | (0xFFFFFFFFull << 32) : parseU64(arg(3)),
+                                                (0xE4DF46D5ull << 32) | uint32_t(parseU64(arg(2))), arg(4).empty() ? 1 : parseU64(arg(4)), &why);
+            vspawn::g_giveParent[0] = vspawn::g_giveParent[1] = 0;
+            WAIT(1500);
+            wardrobe::load(game::basePed(), &c, nullptr, 0);
+            bool in = false;
+            for (auto& o : c.items) in |= o.item == item;
+            util::log("lab: pgive %08X slot %s: %s %s, items %zu -> %zu, %s", item, arg(2).c_str(), ok ? "ok" : "FAILED", why.c_str(), had, c.items.size(),
+                      in ? "IN THE WARDROBE" : "not in the wardrobe");
+        } else if (cmd == "own") {
+            // own ITEM SLOT MALE [REASON]: put an item in a story character's wardrobe for good (MALE 1 Jason, 0 Lucia), as buying it does.
+            // Refused when it's owned already or no owned piece uses that slot (a wrong slot would file it where nothing looks).
+            const uint32_t item = uint32_t(parseU64(arg(1))), slot = uint32_t(parseU64(arg(2)));
+            const int male = int(parseU64(arg(3)));
+            wardrobe::Contents c;
+            std::string why;
+            if (arg(3).empty() || !wardrobe::load(game::basePed(), &c, &why, male) || c.male != male) { util::log("lab: own %08X: %s", item, why.empty() ? "that wardrobe wasn't found" : why.c_str()); continue; }
+            bool have = false, known = false;
+            for (auto& o : c.items) { have |= o.item == item; known |= o.slot == slot; }
+            if (have || !known) { util::log("lab: own %08X: %s", item, have ? "already owned" : "no owned piece uses that slot: not tried"); continue; }
+            const size_t had = c.items.size();
+            const bool ok = wallet::ownItem(game::basePed(), item, c.wardrobe, slot, &why, arg(4).empty() ? 0xE4DF46D5u : (arg(4)[0] == '0' ? uint32_t(parseU64(arg(4))) : util::joaat(arg(4).c_str())));
+            bool in = false;
+            for (int i = 0; ok && i < 30 && !in; ++i) {
+                WAIT(100);
+                if (!wardrobe::load(game::basePed(), &c, nullptr, male)) break;
+                for (auto& o : c.items) in |= o.item == item;
+            }
+            util::log("lab: own %08X slot %08X %s: %s, items %zu -> %zu, %s", item, slot, male ? "Jason" : "Lucia", why.c_str(), had, c.items.size(),
+                      in ? "IN THE WARDROBE" : "not in the wardrobe");
+        } else if (cmd == "shapeflip") {  // shapeflip WHO KEY LO HI MS SECONDS: a slider low and high in turn, on the PC's clock (GetTickCount64 / MS odd: high)
+            const int who = arg(1) == "1" ? 1 : 0;
+            const std::map<std::string, std::string> own = bodyshape::exportShape(who);
+            const uint64_t ms = std::max<uint64_t>(50, parseU64(arg(5)));
+            const double until = util::now() + atof(arg(6).c_str());
+            int shown = -1;
+            while (util::now() < until) {
+                const int hi = int(GetTickCount64() / ms % 2);
+                if (hi != shown) {
+                    std::map<std::string, std::string> v = own;
+                    v[arg(2)] = arg(hi ? 4 : 3);
+                    bodyshape::importShape(who, v);
+                    shown = hi;
+                }
+                WAIT(0);
+            }
+            bodyshape::importShape(who, own);
+            util::log("lab: shapeflip %s done", arg(2).c_str());
+        } else if (cmd == "shape") {
+            // shape 0|1 [KEY=VALUE ...]: Body Shape sliders (body.belly_fat=20 face.jaw_w=-10 size=102) on top of what Jason (0) or
+            // Lucia (1) has set, held and saved as from the menu; without values it logs them
+            const int who = arg(1) == "1" ? 1 : 0;
+            std::map<std::string, std::string> v = bodyshape::exportShape(who);
+            int n = 0;
+            for (int i = 2; !arg(i).empty(); ++i) {
+                const std::vector<std::string> kv = util::split(arg(i), '=');
+                if (kv.size() == 2) { v[kv[0]] = kv[1]; ++n; }
+            }
+            if (n) bodyshape::importShape(who, v);
+            std::string s;
+            for (const auto& [k, x] : bodyshape::exportShape(who)) s += " " + k + "=" + x;
+            util::log("lab: shape %s:%s", who ? "lucia" : "jason", s.c_str());
+        } else if (cmd == "whole") {
+            // whole [save|wear|forget]: the Character Creator's Whole Outfit (no word: log it)
+            creator::testWhole(arg(1));
+        } else if (cmd == "outfit") {
+            // outfit N: Wardrobe > Outfits > Wear Outfit N on the story character
+            wardrobe::testOutfit(int(parseU64(arg(1))));
         } else if (cmd == "dress") {
             wardrobe::testWear(uint32_t(parseU64(arg(1))));
             util::log("lab: dress %s queued", arg(1).c_str());
@@ -1140,6 +1534,7 @@ void run(const std::vector<std::string>& lines) {
             // tp X Y Z [HEADING_RAD]: move the player
             Ped e = game::me();
             bookmarks::rememberSpot();
+            game::settleDeletes();
             game::teleport(e, game::vec(float(atof(arg(1).c_str())), float(atof(arg(2).c_str())), float(atof(arg(3).c_str()))));
             if (!arg(4).empty()) ENTITY::SET_ENTITY_HEADING(e, float(atof(arg(4).c_str())));  // radians
         } else if (cmd == "vpresets" || cmd == "vpreset" || cmd == "vitems" || cmd == "vkeep") {

@@ -351,7 +351,7 @@ bool carryOne(const Ped& p, uint32_t w) {
 
 // keepRest: fill the places the loadout leaves open with what you already carry of that kind (the builder's "Keep").
 void apply(Loadout lo, bool keepRest) {
-    if (g_applying || jobs::busy()) { util::notify("Still working on the last request"); return; }
+    if (g_applying) { util::notify("Still working on the last loadout"); return; }
     g_applying = true;
     jobs::post("Equipping loadout", [lo, keepRest] {
         Ped p = game::me();
@@ -729,6 +729,71 @@ std::string inventory(const Ped& p) {
     return util::fmt("%d: ", n) + out;
 }
 
+// ---- Owned guns ----
+// A gun you own is filed in your character's arsenal (the container next to the wardrobe), as buying it does, with the parts it
+// comes with. It stays yours after a restart whether you carry it or not; the wheel still only holds 2 + 2 + 1.
+namespace {
+int g_ownedN = -1, g_ownable = 0;
+// "Own Every Weapon" leaves out the props among the tools (basketball, Easter egg, camera...): nothing that takes a weapon's place.
+bool realWeapon(const Weapon& w) { return groupName(w.group) != "Tools & Other" || classOf(w.hash) > 0; }
+double g_ownedAt = -1e9;
+int ownedCount() {
+    if (util::now() - g_ownedAt > 3.0) {
+        g_ownedAt = util::now();
+        validate();
+        g_ownedN = g_ownable = 0;
+        for (const Weapon& w : g_all)
+            if (realWeapon(w)) ++g_ownable, g_ownedN += wallet::ownsIt(game::basePed(), w.hash) == 1;
+    }
+    return g_ownedN;
+}
+std::string leadName() {
+    const Ped lucia = PERSCHAR::_GET_PERSCHAR_PED_INDEX(PERSCHAR::VI_GET_PERSISTENT_CHARACTER(0xD058819Fu));
+    return game::exists(lucia) && lucia == game::basePed() ? "Lucia" : "Jason";
+}
+// Worker fiber. 1 added, 2 owned already, 0 not.
+int own(uint32_t w, std::string* why) {
+    const Ped p = game::basePed();
+    const int r = wallet::ownWhereItGoes(p, w, why, util::joaat("purchased"));
+    if (r != 1) return r;
+    for (int i = 0; i < 20; ++i) {
+        if (wallet::ownsIt(p, w) == 1) return 1;
+        WAIT(50);
+    }
+    *why = "the game didn't file it";
+    return 0;
+}
+void ownJob(std::vector<uint32_t> l, const std::string& what) {
+    if (game::me() != game::basePed()) return util::notify("Play as Jason or Lucia first: the guns go to whoever you are");
+    jobs::post(what.c_str(), [l] {
+        int added = 0, had = 0;
+        std::string no, why;
+        for (uint32_t w : l) {
+            const int r = own(w, &why);
+            added += r == 1;
+            had += r == 2;
+            if (!r) { no += (no.empty() ? "" : ", ") + nameOf(w); util::log("weapons: own %08X: %s", w, why.c_str()); }
+        }
+        g_ownedAt = -1e9;
+        if (l.size() == 1) {
+            if (added) util::notify("The %s is %s's now", nameOf(l[0]).c_str(), leadName().c_str());
+            else if (had) util::notify("%s owns the %s already", leadName().c_str(), nameOf(l[0]).c_str());
+            else util::notify("The game didn't take the %s: %s", nameOf(l[0]).c_str(), why.c_str());
+        } else {
+            util::notify(no.empty() ? "%s: %d guns added, %d owned already" : "%s: %d guns added, %d owned already, some not (the log says which)", leadName().c_str(), added, had);
+            if (!no.empty()) util::log("weapons: not owned: %s", no.substr(0, 900).c_str());
+        }
+        ui::refresh();
+    });
+}
+}  // namespace
+void ownAll(const std::vector<uint32_t>& only) {
+    validate();
+    std::vector<uint32_t> l = only;
+    if (l.empty()) for (const Weapon& w : g_all) if (realWeapon(w)) l.push_back(w.hash);
+    ownJob(l, "Adding guns");
+}
+
 int buildMenu() {
     int id = ui::create("Weapons", "weapons");
     buildLoadoutMenus();
@@ -741,7 +806,10 @@ int buildMenu() {
         .link("Loadouts", g_loadoutsMenu,
               "What you carry: 2 long guns, 2 handguns, a melee weapon and a throwable. Presets, your own loadouts, and a builder. "
               "Swaps without dropping anything.")
-        .link("Give Weapons", giveM, "Every weapon in the game by category, with its real name.")
+        .link("Give Weapons", giveM, "Every weapon in the game by category: put it in your hands, or press Right to own it for good.")
+        .action("Own Every Weapon", "Adds every weapon to the arsenal of whoever you're playing, as if bought: yours for good, with its standard parts, even "
+                "after a restart. What you carry doesn't change: take one out with Give Weapons or a Loadout.", [] { ownAll({}); })
+        .val([] { const int n = ownedCount(); return util::fmt("%d / %d", n, g_ownable); })
         .link("Ammo", ammo, "Refill, infinite ammo, no reload.")
         .link("Bullets & Gun Modes", gun, "Explosive and incendiary rounds, teleport / delete / force guns, one-hit kills.")
         .action("Drop Current Weapon", "Drops the weapon in your hands.", [] {
@@ -775,12 +843,17 @@ int buildMenu() {
             if (groupName(w.group) != cat) continue;
             const uint32_t h = w.hash;
             const std::string nm = i18n::nameHash("weapon", h, w.name);
-            m.action(nm, util::fmt("Put the %s (0x%08X) in your hands, with full ammo. If that kind is full (2 long guns, 2 handguns, 1 melee), it replaces one of them; nothing is dropped.", nm.c_str(), h), [h, nm] {
+            const int mine = wallet::ownsIt(game::basePed(), h);
+            m.action(nm, util::fmt(mine == 0 ? "Put the %s (0x%08X) in your hands, with full ammo. Right: own it for good without taking it out. If that kind is full (2 long guns, 2 handguns, 1 melee), it replaces one of them; nothing is dropped."
+                                       : "Put your %s (0x%08X) in your hands, with full ammo. If that kind is full (2 long guns, 2 handguns, 1 melee), it replaces one of them; nothing is dropped.", nm.c_str(), h), [h, nm] {
                 jobs::post(("Giving " + nm).c_str(), [h, nm] {
                     if (give(game::me(), h, true)) { g_bodyAt = -1; util::notify("%s", nm.c_str()); }
                     else util::notify("The game didn't take the %s (the log says why)", nm.c_str());
+                    g_ownedAt = -1e9;
+                    ui::refresh();
                 });
-            });
+            }).val([mine] { return i18n::tr(mine == 1 ? "Owned" : mine == 0 ? "Add" : ""); });
+            if (mine == 0) m.right([h] { ownJob({h}, "Adding a gun"); }, "Own It");
         }
     };
 

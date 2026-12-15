@@ -30,6 +30,7 @@
 #pragma once
 
 #include "core.h"
+#include <map>
 #include "natives.h"  // ViceHook SDK: includes main.h, types.h, nativecaller.h
 #include "../include/kerosene_addon.h"
 
@@ -91,6 +92,8 @@ Ped basePed();                                // your story character, even whil
 uint32_t originalCharacter();                 // its persistent-character hash when known (0 if not)
 void transformTick(double now);               // UI fiber, every frame: visibility, hidden original, death
 
+void settleDeletes();                        // worker fiber: wait before moving the player after a car was deleted
+bool deleteVehicle(Entity v);                // worker fiber: the player gets out first; true once it is gone
 bool deleteEntity(Entity& e);                 // mission entity + DELETE_*; true if it is gone
 bool spawnedByKerosene(const Entity& e);      // made by createPed / createVehicle this session (World's Clear Area clears these)
 bool createVehicle(uint64_t key, Vector3 pos, float heading, Vehicle* out);  // worker fiber only (waits)
@@ -172,6 +175,14 @@ Result set(int64_t value, int64_t* before = nullptr, int64_t* after = nullptr, B
 bool creditSupported(std::string* why = nullptr);
 Result cashOf(const Ped& who, int64_t* cash);                                          // who: the ped you control
 Result credit(const Ped& who, int64_t amount, int64_t* before = nullptr, int64_t* after = nullptr);  // worker fiber (waits for the game)
+// Files one item under a container (a wardrobe's GUID) in a story character's inventory, as a purchase does. Fiber; the game books it a moment later.
+bool ownItem(const Ped& story, uint32_t item, const uint64_t container[2], uint32_t slot, std::string* why = nullptr, uint32_t reason = 0xE4DF46D5u);
+// Where the game would file an item for the lead being played (asks only): its slot under `wardrobe` (a script GUID), 0: nowhere
+// there. places: how many answers the game gave (-1: couldn't ask).
+int ownsIt(const Ped& story, uint32_t item);  // 1 yes, 0 no, -1 can't tell (asks only)
+int ownWhereItGoes(const Ped& story, uint32_t item, std::string* why, uint32_t reason);  // the place the game picks; 1 added, 0 not, 2 owned already
+std::string placesOf(const Ped& story, uint32_t item);  // lab
+uint32_t slotFor(const Ped& story, uint32_t item, const uint64_t wardrobe[2], int* places = nullptr);
 }  // namespace wallet
 // Vehicle mod parts read through the game's own code (vehmods.cpp): research for the lab command `vmod`.
 namespace vmods {
@@ -183,6 +194,18 @@ struct Part { uint64_t def = 0; uint32_t hash = 0; };             // a fitted it
 bool parts(const Info& info, std::vector<Part>* out);             // the parts fitted now (false: can't be read)
 bool addPart(const Info& info, uint64_t def);                     // the game's own add, no kit check (1.0.2.1 only)
 }  // namespace vmods
+// Mod Shop (vehshop.cpp): paint, wraps, liveries and parts through the game's own fit / take-off natives. UI or worker fiber.
+namespace vshop {
+uint32_t inSlot(const Vehicle& v, uint32_t slot);   // the mod item in a slot, 0: none
+void fit(const Vehicle& v, uint32_t item);          // a mod item of the car's own kit
+void takeOff(const Vehicle& v, uint32_t item);
+void cam(const Vehicle& v, float deg, float dist, float up);  // a camera around the car; dist 0: off
+int buildMenu();                                    // Vehicle Options > Mod Shop
+void tick();                                        // UI fiber: the menu's camera goes off with the menu
+void testCar(const Vehicle& v);                     // the lab's car counts as yours while you stand near it
+std::vector<uint32_t> parts(const Vehicle& v);      // every item on it, paint and livery included (sorted); empty if unreadable
+int restore(const Vehicle& v, const std::vector<uint32_t>& want);  // worker fiber: puts that list back; parts still wrong, -1 unreadable
+}  // namespace vshop
 // Vehicle presets (vehpresets.cpp, 0.9.2): a police / taxi / news car is the plain model with one of the game's
 // police (taxi, news) presets applied, which puts it on that kit with its parts and livery.
 namespace vpresets {
@@ -239,8 +262,10 @@ void tick(double now);
 namespace vehicles {
 int buildSpawner();
 int buildOptions();
+float halfLength(const Vehicle& v);  // metres from its middle to its nose
 void tick(double now);
 std::string placementProbe(const std::string& model);  // lab vplace: model dimensions, the nearest road node, the spot a spawn would take
+bool spotFor(uint64_t key, Vector3* pos, float* heading);  // worker fiber: a clear spot beside you for this model (the spawner's own search)
 float baseHeight(const Entity& v);  // its origin's height above its wheels' base (the model's own size; 1 m when unknown)
 }  // namespace vehicles
 namespace peds {
@@ -268,11 +293,12 @@ void takeOff();                   // birds: take off, or land when in the air
 void becameAnimal(const Ped& me); // worker fiber, after a model change: its animal weapon, a word about water
 void rows(ui::Menu& m);           // the Animal Controls rows
 }  // namespace animals
-namespace npc       { int buildMenu(); void tick(double now); void drawHud(); void reset(); void select(const Ped& p); Ped selected(); void reloadScenarios(); }  // select / selected: the inspector's ped; reloadScenarios: addons came or went
+namespace npc       { int buildMenu(); void tick(double now); void drawHud(); void reset(); void select(const Ped& p); Ped selected(); void reloadScenarios(); const std::vector<std::pair<std::string, uint32_t>>& ownScenarios(); }  // select / selected: the inspector's ped; reloadScenarios: addons came or went
 // Weather (weather.cpp, 0.9.2): forced now and persistent; Keep also stops the game's weather update.
 namespace weather   { void addItems(int menu); void apply(int i); bool applyName(const std::string& name); void logState(const char* tag); void snowLab(float v); void snowLevelLab(float v); void dumpTypes();
                       void backToNormal(); void reset(); void tick(double now); }
-namespace world     { int buildWorld(); int buildTime(); int buildMission(); void tick(double now); void reset(); void labArea(float r, uint32_t flags); }
+namespace mission   { bool supported(std::string* why); void skip(); void retry(); void restart(); void quit(); void tick(double now); }  // the story mission you are in
+namespace world     { int buildWorld(); int buildTime(); int buildMission(); void tick(double now); void reset(); void labArea(float r, uint32_t flags); void labCount(float r); }
 namespace freecam {
 int buildMenu();
 void tick(double now, float dt);
@@ -318,6 +344,40 @@ std::vector<std::string> ids(const std::string& category);  // every id, or thos
 // whether you landed and stayed on top. Worker fiber only. Returns the summary line.
 std::string check(const std::string& category, int first, int count);
 }  // namespace locations
+// My Models (props.cpp): props added to the game from outside, placed from the menu.
+namespace props {
+int buildMenu();
+void tick(double now);
+}  // namespace props
+// Creatures (creatures.cpp): the moving ones of My Models, put together from one solid part per bone.
+namespace creatures {
+bool spawn(const std::string& model, const std::string& label, float ahead, std::string* why);  // worker fiber only (waits)
+Entity body();  // the last one's first part (tests)
+int count();
+void act(const std::string& clip);  // "roar", "attack": plays it once
+void mode(int m);                   // 0 follow, 1 wander, 2 attack people, 3 stay
+void removeAll();                   // worker fiber
+std::string state();
+void rows(ui::Menu& m);             // My Models' rows, while there is one
+void tick(double now);
+}  // namespace creatures
+// Homes (homes.cpp): buy homes, go inside, sleep, a safe, repairs with the game's work animations, furniture.
+namespace homes {
+int buildMenu();
+void tick(double now);
+std::string lab(const std::string& sub, const std::string& arg);
+bool charge(int64_t price, std::string* how);  // cash first, then BuckMe (worker or UI fiber)
+void refundBank(int64_t amount);               // into BuckMe, up to its cap
+std::string moneyText(int64_t v);              // "$1,250"
+Ped partnerAround(float within);               // the other lead, when the game has them in the world near you; else invalid
+std::string partnerLabel();                    // "Lucia" or "Jason"
+}
+// Garage (garage.cpp, 2026-12-14): saved cars with their parts, a car dealer, cars stay where you leave them.
+namespace garage { int buildMenu(); void tick(double now); std::string lab(const std::string& sub, const std::string& arg); }
+// Businesses (businesses.cpp, 2026-12-15): buy named places from locations.txt; they pay each in-game day into BuckMe.
+namespace biz { int buildMenu(); void tick(double now); std::string lab(const std::string& sub, const std::string& arg); }
+// Gameplay Tweaks (tweaks.cpp, 2026-12-14): police difficulty, most stars, car bumps, stamina use and refill.
+namespace tweaks { int buildMenu(); void tick(double now); std::string lab(const std::string& sub, const std::string& arg); }
 namespace bookmarks {
 int buildMenu();
 void load();
@@ -360,14 +420,18 @@ inline bool isBodyguard(const Entity& e) { return isBodyguard(toHandle(e)); }
 }  // namespace bodyguards
 namespace settingsm { int buildMenu(); void load(); void save(); }
 namespace selftest  { void tick(double now); }
+namespace creator_research { void tick(double now); }
+namespace creator { int buildMenu(); void tick(double now); void testWhole(const std::string& what); void wholeHold(); }  // local: Character Creator (creator.cpp)  // local: Character Creator research (creator_research.cpp)
+namespace garments { void tick(double now); bool ready(); void shutdown(); }  // local: our colours on chosen clothes (garments.cpp)
 namespace lab       { void tick(double now); }
-namespace anims     { int buildMenu(); }  // scenario animations (animations.cpp)
+namespace anims     { int buildMenu(); int menuId(); void playOnInspected(); }  // scenario animations (animations.cpp)
 namespace weapons  {
 int buildMenu();
 void tick(double now);
 std::string inventory(const Ped& p);
 void testImpact(int mode);
 std::string giveWithFit(uint32_t weapon, int mode);  // lab wfit: one give with an explicit landing mode (0 keep, 1 swap, 2 store)
+void ownAll(const std::vector<uint32_t>& only);      // every gun (or these) owned for good by the lead being played
 std::string loadoutState();                         // lab loadout: what you carry, by kind and carry class
 std::string carryState(const std::string& arg);     // lab carry [on|off]
 }
@@ -383,6 +447,7 @@ bool restore(const Ped& p);                  // back to 2 / 2 / 1 with plain wri
 }  // developer command file (lab.cpp)
 // Clothing, hair and cosmetics of the story characters, through their inventory (wardrobe.cpp).
 namespace wardrobe {
+int dumpTree(const Ped& p, const std::wstring& path);  // lab
 struct Owned { uint32_t item = 0, slot = 0; bool worn = false; uint64_t guid[2] = {}; };
 struct Contents { int inv = -1; uint32_t characterSlot = 0; int male = -1; uint64_t wardrobe[2] = {}; std::vector<Owned> items; };
 int inventoryOf(const Ped& p);                                        // -1: not a story character
@@ -391,9 +456,14 @@ int equip(int inv, const uint64_t guid[2], bool on, uint32_t reason = 0);       
 int buildMenu();
 void tick(double now);
 void testWear(uint32_t id);  // lab: the menu's wear path
+void testPlaces();            // lab: where the game would file every catalog item (asks only), to lab\places.tsv
+void testAdd(const std::string& file);  // lab: addlist
+bool clothesOrHair(uint32_t id);  // a wardrobe item that is clothing, an accessory or a hairstyle (not makeup, nails, a colour)
+void testOutfit(int n);      // lab: Wardrobe > Outfits > Wear Outfit N
 void testRemove(uint32_t id);  // the menu's take-off path (simulator)
 // Clothing for any ped (0.10.0, GitHub issue #1): the Ped Clothing page, and whose clothes it changes.
 int pedClothingMenu();
+int hairBodyMenu();  // the Hair & Body page once built, else -1 (Character Creator)
 void pedClothingFor(const Ped& p, const std::string& who);  // who: shown name ("" = the model's name)
 // The live pages' jobs on a given ped (lab, simulator): each posts a job, like the rows.
 void testPedWear(const Ped& p, uint32_t id);
@@ -481,11 +551,16 @@ std::string list(const std::vector<uint32_t>& categories);
 // KLVS and Z-ROX; the body controls' names from SixNG by holdmysocks. Build 1.0.2.1 only, every call guarded.
 namespace bodyshape {
 int buildMenu();                       // the Body Shape page (linked from the Wardrobe)
+int rootMenu();                        // that page once built, else -1 (Character Creator)
 bool supported(std::string* why = nullptr);
 void tick(double now);                 // UI fiber, every frame: holds what is set (nothing when nothing is)
 void off();                            // Unload Kerosene: the character's own body back, settings saved
 void shutdown(bool processExit);       // DllMain detach: our pose callbacks off (no game calls; waits unless the game is exiting)
 void simSet(bool on, int who);         // the simulator only: the menu acts as if the game were there (who 0 Jason, 1 Lucia)
+// Character Creator's Saved Looks: what's set for Jason (0) or Lucia (1) as "body.<k>", "size", "face.<k>"... keys
+// (only what differs from their own; never base.*), and putting such a set back (everything else to their own).
+std::map<std::string, std::string> exportShape(int who);
+void importShape(int who, const std::map<std::string, std::string>& values);
 }  // namespace bodyshape
 // Character looks (looks.cpp, 0.10.0, pull request #26 by dschmidt10): any ped in one of its own model's looks
 // (outfit:<model>#look=N), including looks the game never picks at random (cs_mandy's look 1). Build 1.0.2.1 only:
@@ -541,7 +616,9 @@ std::string status();        // Diagnostics
 namespace vspawn {
 bool vehicle(uint64_t key, Vector3 pos, float heading, Vehicle* out, std::string* why);
 bool ped(uint64_t key, Vector3 pos, float heading, Ped* out, std::string* why);
+bool object(uint64_t key, Vector3 pos, Entity* out, std::string* why);
 bool giveItem(const Ped& p, uint32_t item, int count, std::string* why);
-bool giveItemRaw(const Ped& p, uint32_t item, uint64_t c3, uint64_t c4, uint64_t c5, std::string* why);              // waits: worker fiber only
+bool giveItemRaw(const Ped& p, uint32_t item, uint64_t c3, uint64_t c4, uint64_t c5, std::string* why);
+extern uint64_t g_giveParent[2];  // lab pgive: the block's first 16 bytes (zero: the game picks)              // waits: worker fiber only
 int slot();
 }

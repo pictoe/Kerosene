@@ -39,16 +39,22 @@
 //                  0x048AB43B), and two more hooks of the same kind (the copy job 0x048ADB00, the pose job 0x048AB3F0)
 //                  carry the lift into the copies hair, lashes and cloth are worked out from.
 // What keeps it safe:
-//   - Jason and Lucia only, never a model you became in Peds: adult bodies only. Size never goes below the character's
-//     own, head and eye growth are capped, the game's head-scale control is never offered.
+//   - Jason, Lucia, and a model you became in Peds only when the game's own ped data gives it an adult body
+//     (bodyshape_adult.inc: adult skeletons, adult or old age group; never a kid or infant skeleton, a young age group
+//     or an animal). Size never goes below the character's own, head and eye growth are capped, the game's head-scale
+//     control is never offered. (Adult models: a local change to Kerosene 0.10.1, not upstream.)
 //   - game build 1.0.2.1 only (build stamp, image size, every routine's first bytes); a routine another mod already
 //     changed is left alone, and only what needs it is switched off;
 //   - every read and write of game memory and every game call is under SEH; a fault switches that part off for the
 //     session and says so;
 //   - nothing is written while every slider is at its start; Unload Kerosene puts the character's own body back.
 #include "kerosene.h"
+#include <array>
+#include <functional>
 
+#include <algorithm>
 #include <atomic>
+#include <deque>
 #include <cstring>
 #include <map>
 #include <set>
@@ -123,6 +129,8 @@ constexpr float kMaxSize = 1.25f;                   // the largest body size (th
 // (mirrored on the right), up, forward, back. lo / hi in the bone's units (scale share or metres). Adults only: the
 // head and the eyes can only grow a little (0.10 and 0.12), and with the size floor no child-like proportions can be
 // made. Don't widen these.
+// Measured on both leads' head models (2026-12-14, vertex weights): the cheek bones hold the skin by 7-8% only, so their
+// ranges are wide (10 mm of bone was 0.7 mm of cheek); no skin at all hangs from fb_jaw, so the jaw rows can't show.
 enum FaceKind { F_SIDE, F_UP, F_FWD, F_ALL, F_MSIDE, F_MUP, F_MFWD, F_MBACK };
 struct FaceCtl { const char* key; const char* label; int section; const char* bone[2]; int kind; float lo, hi; bool random; };
 enum FaceSection { S_HEAD, S_JAW, S_CHEEKS, S_EYES, S_EARS, S_NECK, S_COUNT };
@@ -140,9 +148,9 @@ const FaceCtl kFace[] = {
     {"chin_w", "Chin Width", S_JAW, {"bm_chin", nullptr}, F_SIDE, -0.30f, 0.30f, true},
     {"chin_f", "Chin Forward", S_JAW, {"bm_chin", nullptr}, F_MFWD, -0.012f, 0.012f, true},
     {"chin_u", "Chin Height", S_JAW, {"bm_chin", nullptr}, F_MUP, -0.012f, 0.012f, true},
-    {"cheek_s", "Cheek Fullness", S_CHEEKS, {"bm_l_cheek", "bm_r_cheek"}, F_ALL, -0.30f, 0.30f, true},
-    {"cheek_o", "Cheeks Out", S_CHEEKS, {"bm_l_cheek", "bm_r_cheek"}, F_MSIDE, -0.010f, 0.010f, true},
-    {"cheek_u", "Cheek Height", S_CHEEKS, {"bm_l_cheek", "bm_r_cheek"}, F_MUP, -0.010f, 0.010f, true},
+    {"cheek_full", "Cheek Fullness", S_CHEEKS, {"bm_l_cheek", "bm_r_cheek"}, F_ALL, -0.90f, 2.00f, true},
+    {"cheek_out", "Cheeks Out", S_CHEEKS, {"bm_l_cheek", "bm_r_cheek"}, F_MSIDE, -0.050f, 0.050f, true},
+    {"cheek_up", "Cheek Height", S_CHEEKS, {"bm_l_cheek", "bm_r_cheek"}, F_MUP, -0.050f, 0.050f, true},
     {"eye_s", "Eye Size", S_EYES, {"fb_l_eyeball", "fb_r_eyeball"}, F_ALL, -0.12f, 0.12f, true},
     {"eye_o", "Eye Spacing", S_EYES, {"fb_l_eyeball", "fb_r_eyeball"}, F_MSIDE, -0.004f, 0.004f, true},
     {"eye_u", "Eye Height", S_EYES, {"fb_l_eyeball", "fb_r_eyeball"}, F_MUP, -0.004f, 0.004f, true},
@@ -237,7 +245,7 @@ const char* const kBounceBone[2][2] = {{"sec_l_full_breast", "sec_r_full_breast"
 // ============================================================================================
 //  Each character's choices (Kerosene\bodyshape.ini)
 // ============================================================================================
-enum Who { JASON = 0, LUCIA = 1 };
+enum Who { JASON = 0, LUCIA = 1 };  // 2 and up: an adult model you became in Peds, one slot per model
 constexpr uint32_t kJasonHash = 0x072B3FF4u, kLuciaHash = 0xD058819Fu;
 struct Shape {
     float body[NC] = {};       // percent: + the "more" input, - the "less" input
@@ -246,14 +254,48 @@ struct Shape {
     float fit[NFIT] = {};      // centimetres
     float bounce[4] = {0.f, 0.f, 50.f, 50.f};
     bool stand = true;         // a taller body stands on straight legs
+    bool follow = true;        // eyes, mouth and ears follow the head's width, height and depth (off for shapes set before 2026-12-14)
     std::map<uint32_t, float> base;  // the character's own control values, read before anything was written
     float own = 0.f;           // the character's own size factor (0: not read yet)
 };
-Shape g_s[2];
-int g_who = -1;                // whose body is on screen now: JASON, LUCIA, or -1 (none: another model, no game)
-Shape& cur() { return g_s[g_who == JASON ? JASON : LUCIA]; }
-const char* whoKey(int w) { return w == JASON ? "jason" : "lucia"; }
-const char* whoName(int w) { return w == JASON ? "Jason" : "Lucia"; }
+// Cheek values saved before 2026-12-14 were of a smaller range: the same cheek in the new one.
+float oldCheek(const char* key, const std::function<float(const std::string&)>& get) {
+    const std::string k = key;
+    if (k == "cheek_full") { const float v = get("cheek_s"); return v > 0 ? v * 0.30f / 2.00f : v * 0.30f / 0.90f; }
+    if (k == "cheek_out") return get("cheek_o") / 5.f;
+    if (k == "cheek_up") return get("cheek_u") / 5.f;
+    return 0.f;
+}
+bool headSet(const Shape& s) { return s.face[0] != 0 || s.face[1] != 0 || s.face[2] != 0; }  // Head Width, Height, Depth
+// Slots: 0 Jason, 1 Lucia, then one per adult model you became. Deques, so a new slot never moves the others.
+std::deque<Shape> g_s(2);
+std::deque<uint64_t> g_slotModel(2, 0);  // the model a slot is for (0: Jason's and Lucia's)
+std::deque<std::string> g_slotKey{"jason", "lucia"}, g_slotName{"Jason", "Lucia"};
+int g_who = -1;                // whose body is on screen now: a slot, or -1 (none: a model that isn't shaped, no game)
+Shape& cur() { return g_s[g_who >= 0 && size_t(g_who) < g_s.size() ? size_t(g_who) : size_t(LUCIA)]; }
+const char* whoKey(int w) { return g_slotKey[size_t(w)].c_str(); }
+const char* whoName(int w) {
+    std::string& n = g_slotName[size_t(w)];
+    if (w > LUCIA && (n.empty() || n.compare(0, 2, "0x") == 0)) n = peds::nameOf(g_slotModel[size_t(w)]);
+    return n.c_str();
+}
+#include "bodyshape_adult.inc"
+bool adultModel(uint64_t k) { return k && std::binary_search(std::begin(kAdultModels), std::end(kAdultModels), k); }
+constexpr size_t kMaxSlots = 2 + 256;
+// The slot of an adult model (made the first time), or -1 (not an adult model, or too many models).
+int slotFor(uint64_t model) {
+    if (!adultModel(model)) return -1;
+    for (size_t i = 2; i < g_slotModel.size(); ++i)
+        if (g_slotModel[i] == model) return int(i);
+    if (g_s.size() >= kMaxSlots) return -1;
+    char k[40];
+    snprintf(k, sizeof k, "model_%016llX", (unsigned long long)model);
+    g_s.emplace_back();
+    g_slotModel.push_back(model);
+    g_slotKey.push_back(k);
+    g_slotName.push_back(std::string());
+    return int(g_s.size() - 1);
+}
 bool g_loaded = false, g_dirtySave = false;
 double g_saveAt = 0;
 float g_macro[2] = {};         // the Body Fat and Body Muscle rows (an average, set from the controls when a page opens)
@@ -267,15 +309,19 @@ void load() {
     g_loaded = true;
     util::Ini ini;
     if (!ini.load(iniPath())) return;
-    for (int w = 0; w < 2; ++w) {
+    for (const auto& kv : ini.kv)  // model_<16 hex digits>.<key>: an adult model's own slot
+        if (kv.first.size() > 23 && kv.first.compare(0, 6, "model_") == 0 && kv.first[22] == '.')
+            slotFor(strtoull(kv.first.substr(6, 16).c_str(), nullptr, 16));
+    for (size_t w = 0; w < g_s.size(); ++w) {
         Shape& s = g_s[w];
-        const std::string p = std::string(whoKey(w)) + ".";
+        const std::string p = std::string(whoKey(int(w))) + ".";
         for (int i = 0; i < NC; ++i) s.body[i] = std::min(150.f, std::max(-100.f, ini.getf(p + "body." + kControls[i].key, 0.f)));
         s.size = std::min(200.f, std::max(100.f, ini.getf(p + "size", 100.f)));
-        for (int i = 0; i < NF; ++i) s.face[i] = std::min(100.f, std::max(-100.f, ini.getf(p + "face." + kFace[i].key, 0.f)));
+        for (int i = 0; i < NF; ++i) s.face[i] = std::min(100.f, std::max(-100.f, ini.getf(p + "face." + kFace[i].key, oldCheek(kFace[i].key, [&](const std::string& k) { return ini.getf(p + "face." + k, 0.f); }))));
         for (int i = 0; i < NFIT; ++i) s.fit[i] = std::min(kFitHi, std::max(kFit[i].lo, ini.getf(p + "fit." + kFit[i].key, 0.f)));
         for (int i = 0; i < 4; ++i) s.bounce[i] = std::min(kBounce[i].hi, std::max(0.f, ini.getf(p + "bounce." + kBounce[i].key, kBounce[i].def)));
         s.stand = ini.geti(p + "stand", 1) != 0;
+        s.follow = ini.geti(p + "head_follow", headSet(s) ? 0 : 1) != 0;  // a face tuned before the fix keeps looking as it was tuned
         const float own = ini.getf(p + "own_size", 0.f);
         s.own = std::isfinite(own) && own > 0.8f && own < 1.25f ? own : 0.f;
         const std::string bp = p + "base.";
@@ -291,23 +337,68 @@ void load() {
 void save() {
     util::Ini ini;
     auto num = [](float v) { char b[32]; snprintf(b, sizeof b, "%g", double(v)); return std::string(b); };
-    for (int w = 0; w < 2; ++w) {
+    for (size_t w = 0; w < g_s.size(); ++w) {
         const Shape& s = g_s[w];
-        const std::string p = std::string(whoKey(w)) + ".";
+        const std::string p = std::string(whoKey(int(w))) + ".";
         for (int i = 0; i < NC; ++i) if (s.body[i] != 0) ini.set(p + "body." + kControls[i].key, num(s.body[i]));
         if (s.size != 100.f) ini.set(p + "size", num(s.size));
         for (int i = 0; i < NF; ++i) if (s.face[i] != 0) ini.set(p + "face." + kFace[i].key, num(s.face[i]));
         for (int i = 0; i < NFIT; ++i) if (s.fit[i] != 0) ini.set(p + "fit." + kFit[i].key, num(s.fit[i]));
         for (int i = 0; i < 4; ++i) if (s.bounce[i] != kBounce[i].def) ini.set(p + "bounce." + kBounce[i].key, num(s.bounce[i]));
         if (!s.stand) ini.seti(p + "stand", 0);
+        if (headSet(s)) ini.seti(p + "head_follow", s.follow ? 1 : 0);
         if (s.own > 0) ini.set(p + "own_size", num(s.own));
         for (const auto& b : s.base) { char k[16]; snprintf(k, sizeof k, "%08X", b.first); ini.set(p + "base." + k, num(b.second)); }
     }
-    if (!ini.save(iniPath(), "# Kerosene Body Shape (Wardrobe > Body Shape): what you set for Jason and Lucia.\n"
+    if (!ini.save(iniPath(), "# Kerosene Body Shape (Wardrobe > Body Shape): what you set for Jason, Lucia and each adult model (model_<key>).\n"
                              "# base.* are the character's own body values, read before anything was changed: delete this file to start over.\n"))
         util::log("bodyshape: could not write bodyshape.ini");
 }
 void touch() { g_dirtySave = true; g_saveAt = util::now() + 1.0; }
+}  // namespace
+
+// For the Character Creator's Saved Looks: what's set for Jason (0) or Lucia (1), as keys without the character
+// ("body.<k>", "size", "face.<k>", "fit.<k>", "bounce.<k>", "stand"); only what differs from the character's own.
+// Never the base.* / own_size values: those are the character's own body, read from the game, not a choice.
+std::map<std::string, std::string> exportShape(int who) {
+    std::map<std::string, std::string> out;
+    load();
+    if (who != JASON && who != LUCIA) return out;
+    const Shape& s = g_s[size_t(who)];
+    auto num = [](float v) { char b[32]; snprintf(b, sizeof b, "%g", double(v)); return std::string(b); };
+    for (int i = 0; i < NC; ++i) if (s.body[i] != 0) out[std::string("body.") + kControls[i].key] = num(s.body[i]);
+    if (s.size != 100.f) out["size"] = num(s.size);
+    for (int i = 0; i < NF; ++i) if (s.face[i] != 0) out[std::string("face.") + kFace[i].key] = num(s.face[i]);
+    for (int i = 0; i < NFIT; ++i) if (s.fit[i] != 0) out[std::string("fit.") + kFit[i].key] = num(s.fit[i]);
+    for (int i = 0; i < 4; ++i) if (s.bounce[i] != kBounce[i].def) out[std::string("bounce.") + kBounce[i].key] = num(s.bounce[i]);
+    if (!s.stand) out["stand"] = "0";
+    if (headSet(s)) out["head_follow"] = s.follow ? "1" : "0";
+    return out;
+}
+
+// Puts a shape exported above back on Jason or Lucia: everything not in it goes back to the character's own (0, 100%).
+// Held from the next frame and saved to bodyshape.ini a second later, as if set in the menu.
+void importShape(int who, const std::map<std::string, std::string>& v) {
+    load();
+    if (who != JASON && who != LUCIA) return;
+    Shape& s = g_s[size_t(who)];
+    auto get = [&](const std::string& k, float def) {
+        auto it = v.find(k);
+        if (it == v.end()) return def;
+        const float f = strtof(it->second.c_str(), nullptr);
+        return std::isfinite(f) ? f : def;
+    };
+    for (int i = 0; i < NC; ++i) s.body[i] = std::min(150.f, std::max(-100.f, get(std::string("body.") + kControls[i].key, 0.f)));
+    s.size = std::min(200.f, std::max(100.f, get("size", 100.f)));
+    for (int i = 0; i < NF; ++i) s.face[i] = std::min(100.f, std::max(-100.f, get(std::string("face.") + kFace[i].key, oldCheek(kFace[i].key, [&](const std::string& k) { return get("face." + k, 0.f); }))));
+    for (int i = 0; i < NFIT; ++i) s.fit[i] = std::min(kFitHi, std::max(kFit[i].lo, get(std::string("fit.") + kFit[i].key, 0.f)));
+    for (int i = 0; i < 4; ++i) s.bounce[i] = std::min(kBounce[i].hi, std::max(0.f, get(std::string("bounce.") + kBounce[i].key, kBounce[i].def)));
+    s.stand = get("stand", 1.f) != 0.f;
+    s.follow = get("head_follow", headSet(s) ? 0.f : 1.f) != 0.f;
+    g_bodyDirty = g_faceDirty = g_fitDirty = g_bounceDirty = true;
+    touch();
+}
+namespace {
 
 bool anyBody(const Shape& s) { for (float v : s.body) if (v != 0) return true; return false; }
 bool anyFace(const Shape& s) { for (float v : s.face) if (v != 0) return true; return false; }
@@ -361,13 +452,7 @@ bool peek(uintptr_t a, void* out, size_t n) {
     }
 }
 template <class T> bool rd(uintptr_t a, T& v) { return a > 0x10000 && peek(a, &v, sizeof(T)); }
-bool readable(uintptr_t a, size_t n) {
-    if (a < 0x10000 || !n) return false;
-    MEMORY_BASIC_INFORMATION mi{};
-    if (!VirtualQuery(reinterpret_cast<const void*>(a), &mi, sizeof mi) || mi.State != MEM_COMMIT || (mi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
-        return false;
-    return a + n <= reinterpret_cast<uintptr_t>(mi.BaseAddress) + mi.RegionSize;
-}
+bool readable(uintptr_t a, size_t n) { return n && util::memReadable(a, n); }
 bool inImage(uintptr_t a) { return a >= g_base && a < g_base + kImageSize; }
 bool sigOk(const Sig& s) {
     uint8_t now[24] = {};
@@ -806,7 +891,8 @@ template <class T> struct Ring {
 
 // ---- face shape -----------------------------------------------------------------------------
 struct FaceEnt { int slot = -1, bone = -1; float t[3] = {0, 0, 0}, s[3] = {1, 1, 1}, lt[3] = {}, bt[3] = {}, ls[3] = {}, bs[3] = {1, 1, 1}; bool seen = false; };
-struct FaceSet { uintptr_t skel = 0; int n = 0, slots = 0; FaceEnt e[40]; };
+constexpr int kFaceEnts = 200;
+struct FaceSet { uintptr_t skel = 0; int n = 0, slots = 0; FaceEnt e[kFaceEnts]; };
 Ring<FaceSet> g_face;
 void facePose(uintptr_t skel) {
     FaceSet* S = g_face.live.load(std::memory_order_acquire);
@@ -829,6 +915,45 @@ void facePose(uintptr_t skel) {
         e.seen = true;
     }
     reinterpret_cast<UpdateFn>(g_base + kSkelUpdate)(skel);
+}
+// Head Width, Height and Depth scale bm_head along one of its own axes, and the game hands a bone's scale down to its
+// children axis by axis (x to x, y to y, z to z) without looking at how the child is turned. The rigs of the eyes, the
+// face skin, the jaw and the ears all hang from bm_head turned by quarter turns, so a wider head pushed the eyeballs 8 mm
+// forward instead of 3 mm apart (measured 2026-12-14: bulging or sunk eyes). Every turned bone under the head gets the
+// scale that makes what it hands down point the same way as the head's.
+void headFollow(const Skel& s, FaceSet* S, int head, const std::function<FaceEnt*(int)>& entryAt) {
+    if (head < 0) return;
+    const int hs = slotOf(s, head);
+    const float* grow = nullptr;
+    for (int i = 0; i < S->n; ++i) if (S->e[i].slot == hs) grow = S->e[i].s;
+    if (!grow || (grow[0] == 1.f && grow[1] == 1.f && grow[2] == 1.f)) return;
+    std::map<int, std::array<float, 3>> down;  // the scale each bone under the head should hand down
+    down[head] = {grow[0], grow[1], grow[2]};
+    const uintptr_t buf = *reinterpret_cast<uintptr_t*>(s.obj);
+    for (int b = head + 1; b < head + 900; ++b) {  // parents come before their children
+        const int slot = slotOf(s, b);
+        if (slot < 0) continue;
+        const auto up = down.find(parentOf(s, b));
+        if (up == down.end()) continue;
+        const std::array<float, 3> from = up->second;
+        const float* q = reinterpret_cast<const float*>(buf + size_t(slot) * 48);
+        std::array<float, 3> want{};
+        bool turned = false;
+        for (int a = 0; a < 3; ++a) {
+            const float ax[3] = {a == 0 ? 1.f : 0.f, a == 1 ? 1.f : 0.f, a == 2 ? 1.f : 0.f};
+            float v[3];
+            qrot(q, ax, v);
+            const float n = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+            if (!(n > 0.9f && n < 1.1f)) return;  // not a rotation: leave the rest alone
+            want[size_t(a)] = (v[0] * v[0] * from[0] + v[1] * v[1] * from[1] + v[2] * v[2] * from[2]) / n;
+            turned |= v[a] * v[a] < 0.5f;
+        }
+        if (!turned) { down[b] = from; continue; }  // a small turn (an expression): as the game does it
+        down[b] = want;
+        FaceEnt* e = entryAt(b);
+        if (!e) return;
+        for (size_t a = 0; a < 3; ++a) e->s[a] *= want[a] / from[a];
+    }
 }
 // (Re)binds the face offsets to the player's skeleton; false when none could be bound.
 bool faceBind(uintptr_t ped, const Shape& sh) {
@@ -859,12 +984,12 @@ bool faceBind(uintptr_t ped, const Shape& sh) {
     FaceSet* live = g_face.live.load();
     FaceSet* S = g_face.fresh();
     S->skel = s.obj, S->slots = s.n;
-    auto entry = [&](const char* bone) -> FaceEnt* {
-        const int b = idx(bone), slot = slotOf(s, b);
+    const std::function<FaceEnt*(int)> entryAt = [&](int b) -> FaceEnt* {
+        const int slot = slotOf(s, b);
         if (slot < 0) return nullptr;
         for (int i = 0; i < S->n; ++i)
             if (S->e[i].slot == slot) return &S->e[i];
-        if (S->n >= 40) return nullptr;
+        if (S->n >= kFaceEnts) return nullptr;
         FaceEnt& e = S->e[S->n++];
         e.slot = slot, e.bone = b;
         if (live && live->skel == S->skel)  // what is known of the game's own values carries over
@@ -875,6 +1000,7 @@ bool faceBind(uintptr_t ped, const Shape& sh) {
                 }
         return &e;
     };
+    auto entry = [&](const char* bone) { return entryAt(idx(bone)); };
     for (int c = 0; c < NF; ++c) {
         const float v = std::min(kFace[c].hi, std::max(kFace[c].lo, faceValue(c, sh.face[c])));
         for (int k = 0; k < 2; ++k) {
@@ -911,6 +1037,7 @@ bool faceBind(uintptr_t ped, const Shape& sh) {
             }
         }
     }
+    if (sh.follow) headFollow(s, S, idx("bm_head"), entryAt);
     g_face.live.store(S, std::memory_order_release);
     return true;
 }
@@ -1495,14 +1622,18 @@ Ped g_whoPed;
 int g_whoCached = -1;
 uint64_t g_whoAt = 0;
 int playedWho() {
-    if (game::transformed()) return -1;
     const Ped me = game::me();
     if (!game::exists(me)) return -1;
     const uint64_t t = GetTickCount64();
     if (me == g_whoPed && t - g_whoAt < 2000) return g_whoCached;
-    const int who = whoOf(me);
-    if (who != g_whoCached || me != g_whoPed)
-        util::log("bodyshape: the ped played is %s", who == JASON ? "Jason" : who == LUCIA ? "Lucia" : "not Jason or Lucia");
+    const bool other = game::transformed();
+    const uint64_t model = other ? game::modelOf(me) : 0;
+    const int who = other ? slotFor(model) : whoOf(me);
+    if (who != g_whoCached || me != g_whoPed) {
+        if (who >= 0) util::log("bodyshape: the ped played is %s", whoName(who));
+        else if (other) util::log("bodyshape: the ped played is model 0x%016llX, not an adult body: not shaped", (unsigned long long)model);
+        else util::log("bodyshape: the ped played is not Jason or Lucia");
+    }
     g_whoPed = me, g_whoCached = who, g_whoAt = t;
     return who;
 }
@@ -1675,7 +1806,9 @@ void tick(double now) {
         util::toast("Body Shape: face, fit and bounce switched off after a fault (ViceHook.log)");
     }
     // Nothing set for either character and nothing of ours on the game: nothing to do (not even asking who is played).
-    if (!anyActive(g_s[0]) && !anyActive(g_s[1]) && g_written.empty() && !g_sizeWritten && !g_face.live.load() && !g_bounce.live.load() &&
+    bool anySet = false;
+    for (const Shape& s : g_s) anySet = anySet || anyActive(s);
+    if (!anySet && g_written.empty() && !g_sizeWritten && !g_face.live.load() && !g_bounce.live.load() &&
         !g_fit.live.load() && g_hlOff.load() == 0)
         return;
     const int who = playedWho();
@@ -1814,14 +1947,14 @@ std::string status() {
     std::string why;
     if (!supported(&why)) return why;
     refreshWho();
-    if (g_who < 0) return "Only on Jason or Lucia";
+    if (g_who < 0) return "Only on Jason, Lucia or an adult model";
     return whoName(g_who);
 }
 bool usable(std::string* why) {
     if (!supported(why)) return false;
     refreshWho();
     if (g_who < 0) {
-        if (why) *why = "Body Shape works on Jason and Lucia: go back to your story character (Peds > Restore Original Character).";
+        if (why) *why = "Body Shape works on Jason, Lucia and adult models you become in Peds; this model isn't one.";
         return false;
     }
     return true;
@@ -1869,9 +2002,20 @@ void randomBody(Shape& s) {
     }
 }
 void randomFace(Shape& s) {
-    for (int i = 0; i < NF; ++i) s.face[i] = kFace[i].random ? snap(rnd(-60.f, 60.f), 5.f) : 0.f;
+    for (int i = 0; i < NF; ++i)  // never the jaw: it only holds the teeth, which come through the lips
+        s.face[i] = kFace[i].random && std::string(kFace[i].bone[0]) != "fb_jaw" ? snap(rnd(-60.f, 60.f), 5.f) : 0.f;
 }
 
+// Rows checked in the game on 2026-12-14 (pictures at -100 / +100 on a man in swim shorts, a clerk in uniform and Jason's
+// face) keep no EXP mark; these didn't show clearly enough from where the camera stands and keep it.
+bool notSeenYet(const char* label) {
+    static const std::set<std::string> k = {
+        "Chest Muscle", "Chest Height", "Breast Height", "Breast Spacing", "Cleavage", "Biceps", "Triceps", "Back Muscle",
+        "Neck Fat", "Neck Muscle", "Hip Fat", "Hip Muscle", "Hip Height", "Butt Fat", "Butt Muscle", "Butt Size",
+        "Iris Size", "Pupil Size", "Ear Height", "Earlobe Size", "Ear Tips Height", "Ear Tips Out", "Teeth Size", "Throat",
+        "Neck Sides", "Back of the Head", "Bust of the Clothes", "Arm Length"};
+    return k.count(label) != 0;
+}
 void groupPage(ui::Menu& m, int g) {
     if (!header(m)) return;
     Shape& s = cur();
@@ -1884,7 +2028,8 @@ void groupPage(ui::Menu& m, int g) {
                          : c.kind == 2 ? "Muscle here: right is more. Body Muscle moves it with the rest."
                          : pair ? "Right is more, left is less than the character's own."
                                 : "Right is more than the character's own.";
-        m.real(c.label, &s.body[i], pair ? -100.f : -50.f, 150.f, 5.f, "%+.0f%%", desc, [] { g_bodyDirty = true; touch(); }).exp();
+        m.real(c.label, &s.body[i], pair ? -100.f : -50.f, 150.f, 5.f, "%+.0f%%", desc, [] { g_bodyDirty = true; touch(); });
+        if (notSeenYet(c.label)) m.exp();
     }
     m.action("Reset This Page", "Every slider on this page back to the character's own.", [g] {
         Shape& s = cur();
@@ -1899,13 +2044,25 @@ void groupPage(ui::Menu& m, int g) {
 void facePage(ui::Menu& m, int sect) {
     if (!header(m)) return;
     Shape& s = cur();
+    if (sect == S_HEAD)
+        m.toggle("Features Follow the Head", &s.follow, "Eyes, mouth and ears move with Head Width, Height and Depth. Off, the eyes can bulge or sink. A face "
+                 "you set up before this was added stays off so it keeps its look: switching it on changes that face a little.",
+                 [] { g_faceDirty = true; touch(); });
     for (int i = 0; i < NF; ++i) {
         if (kFace[i].section != sect) continue;
+        if (std::string(kFace[i].bone[0]) == "fb_jaw") {
+            m.info(kFace[i].label, "Not possible on these heads: no skin hangs from the jaw bone, only the teeth do, and above 0 they come through the "
+                                   "lips. A value set before stays as it is (Reset Face clears it). For the jaw line use Chin and Cheeks.", [] { return std::string(); }).na();
+            continue;
+        }
         m.real(kFace[i].label, &s.face[i], -100.f, 100.f, 5.f, "%+.0f%%", "Right is more, left is less. 0 is the character's own.",
-               [] { g_faceDirty = true; touch(); }).exp();
+               [] { g_faceDirty = true; touch(); });
+        if (notSeenYet(kFace[i].label)) m.exp();
     }
 }
 }  // namespace
+
+int rootMenu() { return g_root; }
 
 int buildMenu() {
     load();
@@ -1925,9 +2082,10 @@ int buildMenu() {
                                                   "Cheek fullness, out, height.", "Eye size, spacing, height and depth; iris and pupil size.",
                                                   "Ear size, out, height; earlobes, ear tips.", "Teeth size, throat, neck sides."};
         for (int f = 0; f < S_COUNT; ++f) m.link(kFaceSection[f], g_faceSect[f], desc[f]);
-        m.action("Random Face", "A random face shape (again for another one).", [] { randomFace(cur()); g_faceDirty = true; touch(); ui::refresh(); }).exp();
+        m.action("Random Face", "A random face shape (again for another one).", [] { randomFace(cur()); g_faceDirty = true; touch(); ui::refresh(); });
         m.action("Reset Face", "Every face slider back to the character's own.", [] {
             for (float& v : cur().face) v = 0;
+            cur().follow = true;
             g_faceDirty = true;
             touch();
             ui::refresh();
@@ -1937,8 +2095,10 @@ int buildMenu() {
     ui::get(g_fitMenu).rebuild = [](ui::Menu& m) {
         if (!header(m)) return;
         Shape& s = cur();
-        for (int i = 0; i < NFIT; ++i)
-            m.real(kFit[i].label, &s.fit[i], kFit[i].lo, kFitHi, 0.5f, "%+.1f cm", kFit[i].desc, [] { g_fitDirty = true; touch(); }).exp();
+        for (int i = 0; i < NFIT; ++i) {
+            m.real(kFit[i].label, &s.fit[i], kFit[i].lo, kFitHi, 0.5f, "%+.1f cm", kFit[i].desc, [] { g_fitDirty = true; touch(); });
+            if (notSeenYet(kFit[i].label)) m.exp();
+        }
         m.action("Reset Clothes Fit", "Everything back to the game's own fit.", [] {
             for (float& v : cur().fit) v = 0;
             g_fitDirty = true;
@@ -1968,15 +2128,15 @@ int buildMenu() {
         g_macro[0] = avgOf(s, 1);
         g_macro[1] = avgOf(s, 2);
         m.real("Body Fat", &g_macro[0], -100.f, 120.f, 5.f, "%+.0f%%", "Fat on every body part at once (right is more, left is less). The pages below fine-tune each part.",
-               [] { setAll(cur(), 1, g_macro[0]); g_bodyDirty = true; touch(); }).exp();
+               [] { setAll(cur(), 1, g_macro[0]); g_bodyDirty = true; touch(); });
         m.real("Body Muscle", &g_macro[1], -40.f, 120.f, 5.f, "%+.0f%%", "Muscle on every body part at once. The pages below fine-tune each part.",
-               [] { setAll(cur(), 2, g_macro[1]); g_bodyDirty = true; touch(); }).exp();
+               [] { setAll(cur(), 2, g_macro[1]); g_bodyDirty = true; touch(); });
         const float own = s.own > 0 ? s.own : 1.f;
         const float maxPct = std::floor(kMaxSize / own * 100.f);
         m.real("Body Size", &s.size, 100.f, maxPct, 1.f, "%.0f%%", "The whole body bigger, as a share of the character's own size (100%). Never smaller than their own.",
-               [] { g_bodyDirty = true; touch(); }).exp();
+               [] { g_bodyDirty = true; touch(); });
         m.toggle("Stand Straight When Taller", &s.stand, "A body bigger than the character's own would stand and walk on bent knees (the game keeps the hips at "
-                 "their usual height): this lifts the hips and straightens the legs, so the feet stay on the ground.", [] { g_bodyDirty = true; touch(); }).exp();
+                 "their usual height): this lifts the hips and straightens the legs, so the feet stay on the ground.", [] { g_bodyDirty = true; touch(); });
         for (int g = 0; g < G_COUNT; ++g) m.link(kGroupName[g], g_groupMenu[g], kGroupDesc[g]);
         m.link("Face Shape", g_faceMenu, "Head, jaw, chin, cheeks, eyes, ears, teeth and neck.");
         m.link("Clothes Fit", g_fitMenu, "Clothes further from the body or closer, in centimetres; shoulder width and arm length.");
@@ -1986,7 +2146,7 @@ int buildMenu() {
             g_bodyDirty = true;
             touch();
             ui::refresh();
-        }).exp();
+        });
         m.action("Reset Body", "Every body slider and the size back to the character's own (face, fit and bounce stay).", [] {
             Shape& s = cur();
             for (float& v : s.body) v = 0;

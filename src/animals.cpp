@@ -2,13 +2,11 @@
 //
 // Why: as an animal the game gives you its movement and nothing else; the attack, jump and call buttons do nothing.
 // GTA VI has the animal side of RDR2's task set, so Kerosene drives it from your keys and pad:
-//   - Attack: Kerosene's own pounce, not the game's AI. The animal turns to the ped in front of it and, when that
-//     ped is a few metres away, leaps at it (on the ground the animation sets a ped's speed every frame, so only a
-//     leap moves it); in reach it bites: TASK_COMBAT_ANIMAL_CHARGE_PED for 0.7 s, just for the animal's own attack
-//     clip and sound, while APPLY_DAMAGE_TO_PED, PLAY_PAIN and a knock-back land the hit. The task is cut short when
-//     the animal starts chasing (moves 1.2 m) or you move, so it never runs off. (0.10.0 first sent the charge task
-//     from 7 m: the AI ran after the ped and often never bit.)
-//   - Jump: TASK_JUMP; an animal with no jump of its own gets a hop (its speed, plus an upward push for 3 frames).
+//   - Attack: Kerosene's own charge, not the game's AI. The animal runs at the ped in front of it (TASK_GO_TO_COORD_
+//     ANY_MEANS, up to 16 m) and bites in reach: TASK_COMBAT_ANIMAL_CHARGE_PED for 0.7 s, just for the animal's own
+//     attack clip and sound, while APPLY_DAMAGE_TO_PED, PLAY_PAIN and a knock-back land the hit. Your own movement
+//     ends it. (A leap was tried first: a ped on the ground can't be thrown, so it never got there.)
+//   - Jump: TASK_JUMP; an animal with no jump of its own gets a hop (an arc of about a metre, while it runs on).
 //   - Sound: a dog barks (TASK_BARK), any other animal warns the nearest ped (TASK_COMBAT_ANIMAL_WARN: growl, hiss,
 //     rattle, snort), and with nobody around it cries out (PLAY_PAIN). The task is cleared after 1.2-1.6 s, at once
 //     when you move or when it starts walking the animal toward the ped (it used to run on).
@@ -36,12 +34,11 @@ int g_size = 1;              // 0 small, 1 medium, 2 large: damage and hop
 std::string g_name;          // the model's name (crm_dog_boxer_m_00)
 std::string g_label;         // and what the menu calls it (Boxer (Male))
 double g_nextLook = 0;
-// attack: a pounce (g_pounceUntil), then the bite (g_attackUntil, the game's attack task for its clip)
+// attack: a charge (g_chargeUntil), then the bite (g_attackUntil, the game's attack task for its clip)
 Ped g_target;
-double g_attackUntil = 0, g_attackFrom = 0, g_pounceUntil = 0;
+double g_attackUntil = 0, g_attackFrom = 0, g_chargeUntil = 0;
 bool g_hit = false;
-int g_pounceFrames = 0;
-float g_pounceSpeed = 0.f;
+double g_nextChase = 0;
 Vector3 g_biteAt{};
 // call: the bark / warn task, cleared at g_callUntil
 double g_callUntil = 0;
@@ -54,10 +51,13 @@ int g_driftLogged = 0;  // 1 cleared, 2 cleared at once: logged once each per an
 // jump
 double g_jumpCheck = 0;
 int g_hopFrames = 0;
+double g_hopFrom = 0;
+float g_hopZ = 0, g_hopFeet = 0;
 bool g_hopLogged = false;
 // flight
 bool g_flying = false, g_landing = false;
-double g_nextFly = 0, g_flyFrom = 0;
+double g_nextFly = 0, g_flyFrom = 0, g_landFrom = 0, g_landAt = 0;
+float g_landZ = 0;
 // pad edges
 WORD g_padPrev = 0;
 
@@ -102,8 +102,7 @@ void look(const Ped& me) {
     for (const char* w : kLarge) if (has(g_name, w)) g_size = 2;
     for (const char* w : kSmall) if (has(g_name, w)) g_size = 0;
     g_flying = g_landing = false;
-    g_attackUntil = g_pounceUntil = g_callUntil = 0;
-    g_pounceFrames = 0;
+    g_attackUntil = g_chargeUntil = g_callUntil = 0;
     g_stage = 0;
     g_driftLogged = 0;
     g_nextBlock = 0;
@@ -129,7 +128,7 @@ Ped pickTarget(const Ped& me, float reach) {
     return best;
 }
 float reachOf() { return g_size == 2 ? 3.2f : g_size == 1 ? 2.4f : 1.4f; }
-float pounceOf() { return reachOf() + (g_size == 2 ? 4.f : g_size == 1 ? 3.5f : 1.6f); }  // how far it leaps from
+float chargeOf() { return g_size == 2 ? 16.f : g_size == 1 ? 12.f : 6.f; }  // how far it charges from
 int damageOf() { return g_size == 2 ? 90 : g_size == 1 ? 45 : 10; }
 float headingTo(Vector3 a, Vector3 b) { return std::atan2(-(b.x - a.x), b.y - a.y); }  // radians, GTA VI's unit
 float flatDist(Vector3 a, Vector3 b) { return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)); }
@@ -188,27 +187,38 @@ void moveInput(float* fwd, float* up, bool* fast) {
     *up = std::max(-1.f, std::min(1.f, *up));
 }
 
+// Landing: the game's fly task keeps its height when it's told to go to the ground (a gull flew on level for 200 m) and takes back
+// any speed it's given, so Kerosene brings the bird down itself, frame by frame, while the task flaps it forward.
+void landStep(const Ped& me, double now) {
+    const Vector3 at = game::coords(me);
+    float gz = at.z - 30.f;
+    const bool known = game::groundZ(at, &gz);
+    const float up = at.z - gz;
+    if ((known && up < 0.45f) || (now - g_landFrom > 0.5 && !ENTITY::IS_ENTITY_IN_AIR(me)) || ENTITY::IS_ENTITY_IN_WATER(me) || now - g_landFrom > 20.0) {
+        g_flying = g_landing = false;
+        TASK::CLEAR_PED_TASKS_IMMEDIATELY(me, FALSE, FALSE);
+        util::log("animal: %s landed, %.1f m over the ground after %.1f s", g_name.c_str(), up, now - g_landFrom);
+        return;
+    }
+    const float h = game::heading(me), down = std::max(1.2f, std::min(6.f, up * 0.9f)), dt = float(std::max(0.0, std::min(0.1, now - g_landAt)));
+    g_landAt = now;
+    Vector3 to = at;
+    to.z = std::max(known ? gz + 0.3f : -1e5f, std::min(g_landZ, at.z) - down * dt);  // only the height: the way ahead stays the game's, walls and all
+    g_landZ = to.z;
+    ENTITY::SET_ENTITY_COORDS_NO_OFFSET(me, to, TRUE, TRUE, TRUE, 0.f);
+    if (now < g_nextFly) return;
+    g_nextFly = now + 0.6;  // the wings keep going
+    TASK::TASK_FLY_TO_COORD(me, 1.f, game::vec(at.x - std::sin(h) * 10.f, at.y + std::cos(h) * 10.f, gz), TRUE, FALSE);
+}
+
 void flyStep(const Ped& me, double now) {
+    if (g_landing) return landStep(me, now);
     if (now < g_nextFly) return;
     g_nextFly = now + 0.3;
     float fwd, up;
     bool fast;
     moveInput(&fwd, &up, &fast);
     const Vector3 at = game::coords(me);
-    if (g_landing) {
-        float gz = at.z - 30.f;
-        game::groundZ(at, &gz);
-        if (!ENTITY::IS_ENTITY_IN_AIR(me) || at.z - gz < 0.8f || now - g_flyFrom > 8.0) {
-            g_flying = g_landing = false;
-            TASK::CLEAR_PED_TASKS(me, FALSE, FALSE);
-            util::log("animal: %s landed", g_name.c_str());
-            return;
-        }
-        const Vector3 cam = CAM::GET_GAMEPLAY_CAM_ROT(2);
-        const float yaw = toRad(cam.z);
-        TASK::TASK_FLY_TO_COORD(me, 1.f, game::vec(at.x - std::sin(yaw) * 4.f, at.y + std::cos(yaw) * 4.f, gz), TRUE, FALSE);
-        return;
-    }
     const Vector3 cam = CAM::GET_GAMEPLAY_CAM_ROT(2);
     const float yaw = toRad(cam.z), pitch = toRad(cam.x);
     const float ahead = fwd > 0.05f ? 30.f * fwd : 3.f;  // no stick: hold position, a little ahead
@@ -236,8 +246,7 @@ bool controlling() {
 
 // The bite itself, in reach: the animal's own attack clip (the game's charge task, kept short) and the hit.
 void bite(const Ped& me, double now) {
-    g_pounceUntil = 0;
-    g_pounceFrames = 0;
+    g_chargeUntil = 0;
     g_biteAt = game::coords(me);
     g_attackFrom = now;
     g_attackUntil = now + 0.7;
@@ -249,12 +258,12 @@ void bite(const Ped& me, double now) {
 void attack() {
     const Ped me = game::me();
     if (!controlling()) return;
-    if (g_flying || g_attackUntil > 0 || g_pounceUntil > 0) return;
+    if (g_flying || g_attackUntil > 0 || g_chargeUntil > 0) return;
     if (g_callUntil > 0) { g_callUntil = 0; TASK::CLEAR_PED_TASKS(me, FALSE, FALSE); }
-    Ped t = pickTarget(me, pounceOf());
+    Ped t = pickTarget(me, chargeOf());
     if (!game::exists(t)) {
         AUDIO::PLAY_PAIN(me, 2, 0.f, FALSE, FALSE);  // a snap at the air
-        util::log("animal: %s attacks: nobody within %.1f m in front", g_name.c_str(), pounceOf());
+        util::log("animal: %s attacks: nobody within %.1f m in front", g_name.c_str(), chargeOf());
         return;
     }
     g_target = t;
@@ -263,14 +272,12 @@ void attack() {
     const Vector3 at = game::coords(me), to = game::coords(t);
     const float d = flatDist(at, to);
     util::log("animal: %s attacks %s at %.1f m (%s)", g_name.c_str(), peds::nameOf(game::modelOf(t)).c_str(), d,
-              d <= reachOf() ? "bite" : "pounce");
+              d <= reachOf() ? "bite" : "charge");
     if (d <= reachOf()) return bite(me, now);
-    // A pounce: up 3 m/s (about 0.6 s in the air) and across fast enough to land just short of the ped.
-    ENTITY::SET_ENTITY_HEADING(me, headingTo(at, to));
-    g_pounceSpeed = std::max(3.f, std::min(13.f, (d - reachOf() * 0.6f) / 0.6f));
-    g_pounceFrames = 3;
+    // A charge: the game's own run-there task (6 to 7.5 m/s, with the animal's running clips), then the bite.
     g_attackFrom = now;
-    g_pounceUntil = now + 0.85;
+    g_nextChase = 0;
+    g_chargeUntil = now + 4.0;
 }
 
 void jump() {
@@ -285,7 +292,7 @@ void jump() {
 void sound() {
     const Ped me = game::me();
     if (!controlling()) return;
-    if (g_attackUntil > 0 || g_pounceUntil > 0) return;
+    if (g_attackUntil > 0 || g_chargeUntil > 0) return;
     Ped t = pickTarget(me, 25.f);
     g_callAt = game::coords(me);
     if (g_dog) TASK::TASK_BARK(me, game::exists(t) ? t : me, FALSE), g_callUntil = util::now() + 1.2;
@@ -299,6 +306,7 @@ void takeOff() {
     if (!controlling()) return;
     if (!g_bird) return util::notify(i18n::tr("Only birds fly").c_str());
     if (g_flying) {  // in the air: land
+        if (!g_landing) g_landFrom = g_landAt = util::now(), g_landZ = game::coords(me).z;
         g_landing = true;
         g_nextFly = 0;
         return;
@@ -377,7 +385,7 @@ void tick(double now) {
         }
     }
     const bool input = moving();
-    const bool busy = g_attackUntil > 0 || g_pounceUntil > 0 || g_callUntil > 0 || g_hopFrames > 0 || g_jumpCheck > 0 || g_flying;
+    const bool busy = g_attackUntil > 0 || g_chargeUntil > 0 || g_callUntil > 0 || g_hopFrames > 0 || g_jumpCheck > 0 || g_flying;
     if (input || busy) g_lastInput = now;
     if (now >= g_nextBlock) {  // its own reactions (fleeing a shot, a car) don't move it: as for any player
         g_nextBlock = now + 1.0;
@@ -385,29 +393,23 @@ void tick(double now) {
         g_blocked = me;
     }
     if (att) attack();
-    if (jmp && !g_flying && g_pounceUntil == 0 && g_attackUntil == 0) jump();
+    if (jmp && !g_flying && g_chargeUntil == 0 && g_attackUntil == 0) jump();
     if (snd) sound();
-    // the pounce: three frames to leave the ground toward the ped, then the bite when it's in reach
-    if (g_pounceUntil > 0) {
-        const Vector3 at = game::coords(me);
-        if (!game::exists(g_target)) {
-            g_pounceUntil = 0;
-            g_pounceFrames = 0;
-        } else if (g_pounceFrames > 0) {
-            const bool first = g_pounceFrames == 3;
-            --g_pounceFrames;
-            const float h = headingTo(at, game::coords(g_target));
-            const Vector3 v = vh::invoke<Vector3>(0x95BE623A0D24F67Eull, me, FALSE);  // GET_ENTITY_SPEED_VECTOR
-            ENTITY::SET_ENTITY_HEADING(me, h);
-            ENTITY::SET_ENTITY_VELOCITY(me, game::vec(-std::sin(h) * g_pounceSpeed, std::cos(h) * g_pounceSpeed, first || v.z < 0.5f ? 3.f : v.z));
-        } else {
-            const float d = flatDist(at, game::coords(g_target));
-            if (d <= reachOf() || (now >= g_pounceUntil && d <= reachOf() + 0.8f)) {
-                bite(me, now);
-            } else if (now >= g_pounceUntil) {
-                g_pounceUntil = 0;
-                util::log("animal: %s missed (%.1f m short)", g_name.c_str(), d - reachOf());
-            }
+    // the charge: run at the ped (told again as it moves), then the bite when it's in reach
+    if (g_chargeUntil > 0) {
+        const float d = game::exists(g_target) ? flatDist(game::coords(me), game::coords(g_target)) : 0.f;
+        if (!game::exists(g_target) || PED::IS_PED_DEAD_OR_DYING(g_target, TRUE) || (input && now - g_attackFrom > 0.3)) {
+            g_chargeUntil = 0;
+            TASK::CLEAR_PED_TASKS(me, FALSE, FALSE);
+        } else if (d <= reachOf() * 0.85f) {
+            bite(me, now);
+        } else if (now >= g_chargeUntil) {
+            g_chargeUntil = 0;
+            TASK::CLEAR_PED_TASKS(me, FALSE, FALSE);
+            util::log("animal: %s didn't catch them (%.1f m short)", g_name.c_str(), d - reachOf());
+        } else if (now >= g_nextChase) {
+            g_nextChase = now + 0.4;
+            TASK::TASK_GO_TO_COORD_ANY_MEANS(me, game::coords(g_target), 3.f, Entity{}, FALSE, 0, -1.0f);
         }
     }
     // the bite: the game's attack task, only for its clip; ended when it's done, when you move, or when it starts
@@ -450,16 +452,19 @@ void tick(double now) {
     if (g_jumpCheck > 0 && now >= g_jumpCheck) {
         g_jumpCheck = 0;
         if (!ENTITY::IS_ENTITY_IN_AIR(me) && !PED::IS_PED_JUMPING(me)) {
-            g_hopFrames = 3;
+            const Vector3 c = game::coords(me);
+            float gz = c.z;
+            g_hopFrames = 1, g_hopFrom = now, g_hopZ = c.z, g_hopFeet = game::groundZ(c, &gz) ? std::max(0.f, c.z - gz) : 0.f;
             if (!g_hopLogged) util::log("animal: %s has no jump of its own: a hop instead", g_name.c_str());
             g_hopLogged = true;
         }
     }
-    if (g_hopFrames > 0) {
-        --g_hopFrames;
-        const Vector3 v = vh::invoke<Vector3>(0x95BE623A0D24F67Eull, me, FALSE);  // GET_ENTITY_SPEED_VECTOR
-        const float upV = g_size == 2 ? 4.5f : g_size == 1 ? 5.0f : 3.5f;
-        ENTITY::SET_ENTITY_VELOCITY(me, game::vec(v.x * 1.1f, v.y * 1.1f, upV));
+    if (g_hopFrames > 0) {  // the height only, up and down in an arc: the game holds a ped's feet to the ground and takes back a push or a speed
+        Vector3 c = game::coords(me);
+        float gz = c.z;
+        const float t = float(now - g_hopFrom), v = g_size == 2 ? 4.2f : g_size == 1 ? 4.6f : 3.4f, up = v * t - 4.9f * t * t;
+        if (t > 0.15f && (up <= 0.02f || (game::groundZ(c, &gz) && g_hopZ + up < gz + g_hopFeet))) g_hopFrames = 0;
+        else c.z = g_hopZ + up, ENTITY::SET_ENTITY_COORDS_NO_OFFSET(me, c, TRUE, TRUE, TRUE, 0.f);
     }
     if (g_flying) flyStep(me, now);
 }
@@ -473,30 +478,25 @@ void rows(ui::Menu& m) {
                       "and lands), E / pad X calls (barks, growls, hisses). In the air: W / left stick forward, Space and Ctrl or the "
                       "triggers climb and dive, Shift faster. Not while the menu is open."),
              [] { savePrefs(); })
-        .exp()
         .info(i18n::tr("You Are"), i18n::tr("The animal you're playing as, and what it can do."), [] {
             if (!controlling()) return i18n::tr("not an animal");
             return g_label + (g_bird ? " (" + i18n::tr("flies") + ")" : g_water ? " (" + i18n::tr("swims") + ")" : "");
         })
-        .action(i18n::tr("Attack"), i18n::tr("Lunge at the ped in front of you and bite, claw or ram it (R / pad B)."), [] {
+        .action(i18n::tr("Attack"), i18n::tr("Run at the ped in front of you and bite, claw or ram it (R / pad B). Moving yourself calls it off."), [] {
             if (!controlling()) return util::notify(i18n::tr("Become an animal in Peds first").c_str());
             attack();
         })
-        .exp()
         .action(i18n::tr("Jump"), i18n::tr("Jump, or hop for an animal that has no jump of its own (Space / pad A). A bird takes off."), [] {
             if (!controlling()) return util::notify(i18n::tr("Become an animal in Peds first").c_str());
             jump();
         })
-        .exp()
         .action(i18n::tr("Call"), i18n::tr("Bark, growl, hiss or cry at the nearest ped (E / pad X)."), [] {
             if (!controlling()) return util::notify(i18n::tr("Become an animal in Peds first").c_str());
             sound();
         })
-        .exp()
         .action(i18n::tr("Take Off / Land"), i18n::tr("Birds: into the air, or back down to the ground (Space / pad A; X / pad B lands)."), [] {
             if (!controlling()) return util::notify(i18n::tr("Become an animal in Peds first").c_str());
             takeOff();
-        })
-        .exp();
+        });
 }
 }  // namespace animals

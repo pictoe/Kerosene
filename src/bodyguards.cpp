@@ -873,7 +873,7 @@ int buildMenu() {
                     pd::standStill(g.ped);
                 }
                 ui::refresh();
-            }).exp()
+            })
             .action("Bring Guards to Me", "Move every guard into formation around you.", [] {
                 const Handle me = wd::player();
                 int slot = 0;

@@ -15,6 +15,7 @@ void buildMenus() {
     const int weaponsM = weapons::buildMenu();
     const int pedM = peds::buildMenu();
     const int wardrobeM = wardrobe::buildMenu();
+    const int creatorM = creator::buildMenu();  // local: after the Wardrobe (it links Hair & Body and Body Shape)
     const int animsM = anims::buildMenu();
     const int npcM = npc::buildMenu();
     const int guardsM = bodyguards::buildMenu();
@@ -22,6 +23,11 @@ void buildMenus() {
     const int locs = locations::buildMenu();
     const int marks = bookmarks::buildMenu();
     const int worldM = world::buildWorld();
+    const int propsM = props::buildMenu();
+    const int homesM = homes::buildMenu();
+    const int garageM = garage::buildMenu();
+    const int tweaksM = tweaks::buildMenu();
+    const int bizM = biz::buildMenu();
     const int visualsM = visuals::buildMenu();
     const int timeM = world::buildTime();
     const int mission = world::buildMission();
@@ -35,15 +41,21 @@ void buildMenus() {
         .link("Weapons", weaponsM, "Every weapon by name, loadouts, infinite ammo, explosive rounds and gun modes.")
         .link("Vehicle Spawner", spawner, "Every vehicle in the game by category, spawn inside, despawn previous.")
         .link("Vehicle Options", vopts, "Speedometer, repair, performance, indestructible, paint.")
+        .link("Character Creator", creatorM, "Make Jason and Lucia look the way you want: face, skin tone, eyes, lashes, teeth and body from any character in the game, plus hair, makeup, face shape and height.")
         .link("Wardrobe", wardrobeM, "Your clothes, hair, tattoos and accessories from the game's whole catalog (Jason's and Lucia's wardrobe, or the model you became in Peds), and Jason's and Lucia's Body Shape.")
         .link("Animations", animsM, "Every scenario animation in the game (dance, smoke, sit, lean, phone, workout...), on you or nearby peds.")
         .link("Peds", pedM, "Spawn any ped beside you, or become one. Story, police, gangs, animals and the rest.")
         .link("NPC Inspector", npcM, "Director mode: scan, select, marker, and command nearby peds.")
         .link("Bodyguards", guardsM, "Armed guards that follow you, ride with you and fight anyone who comes for you.")
         .link("Creator & Freecam", creator, "Ghost Observer, detached freecam, saved locations.")
+        .link("Homes", homesM, "Buy a home, go inside, sleep, keep cash in its safe, fix it up and furnish it.")
+        .link("Garage", garageM, "Keep as many cars as you like, buy cars, and find them where you left them.")
+        .link("Businesses", bizM, "Buy shops, restaurants, gas stations, motels and clubs: they pay you every in-game day.")
+        .link("Gameplay Tweaks", tweaksM, "Police strictness, most stars, car bumps, how fast stamina runs out and comes back.")
         .link("Locations", locs, "Teleport to 1,400+ named places: search, nearest, by region or category, interiors.")
         .link("Teleport & Bookmarks", marks, "Waypoint, coordinates and your saved spots.")
         .link("World", worldM, "Freeze traffic and peds, riot mode, clear area, density.")
+        .link("My Models", propsM, "Your own 3D models in the world, and any prop of the game by name.")
         .link("Visuals", visualsM, "ESP for peds and vehicles, waypoint marker, crosshair, radar, info panel, hide from capture.")
         .link("Time & Weather", timeM, "Slow motion, time-of-day scrubber, weather.")
         .link("Mission", mission, "Force a mission fail.")
@@ -118,11 +130,20 @@ void uiMain() {
             npc::tick(now);
             bodyguards::tick(now);
             world::tick(now);
+            props::tick(now);
+            homes::tick(now);
+            garage::tick(now);
+            tweaks::tick(now);
+            biz::tick(now);
+            creatures::tick(now);
             noclip::tick(now, dt);
             animals::tick(now);
             freecam::tick(now, dt);
             firstperson::tick(now);
             selftest::tick(now);
+            creator_research::tick(now);
+            garments::tick(now);
+            creator::tick(now);
             lab::tick(now);
             bodyshape::tick(now);
             addons::tick(now, dt);
@@ -147,6 +168,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
         keyboardHandlerRegister(ui::onKeyboard);
         break;
     case DLL_PROCESS_DETACH:
+        if (!reserved) garments::shutdown();  // its search thread stopped
         bodyshape::shutdown(reserved != nullptr);  // our pose callbacks off, once no game thread is inside them (no natives)
         firstperson::shutdown();  // puts the game's camera call and view request back (no natives)
         keyboardHandlerUnregister(ui::onKeyboard);

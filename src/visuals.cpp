@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <map>
+namespace player { int wantedSeen(); }  // player.cpp: the stars, read twice a second on the script thread
 
 namespace visuals {
 namespace {
@@ -232,7 +233,7 @@ void save() {
     ini.load(iniPath());  // keep everything else in settings.ini
     for (const BoolKey& b : boolKeys()) ini.seti(b.key, *b.v ? 1 : 0);
     for (const IntKey& i : intKeys()) ini.seti(i.key, *i.v);
-    ini.save(iniPath(), "Kerosene settings");
+    ini.save(iniPath(), "# Kerosene settings (written by the menu; safe to edit while the game is closed)\n");
 }
 
 // ---- scan (4 times a second) ------------------------------------------------------------------
@@ -1008,7 +1009,7 @@ void drawInfo(Vec3 me, const Handle& player) {
         lines.push_back(util::fmt("%s %02d:%02d", i18n::tr("Time").c_str(), hh, mm));
     }
     if (S.infoFps) lines.push_back(util::fmt("%s %.0f", i18n::tr("FPS").c_str(), g_fps));
-    if (S.infoWanted) lines.push_back(util::fmt("%s %d", i18n::tr("Wanted").c_str(), engine::world::wantedLevel()));
+    if (S.infoWanted) lines.push_back(util::fmt("%s %d", i18n::tr("Wanted").c_str(), player::wantedSeen()));
     if (S.infoCounts) {
         int p = 0, v = 0;
         for (const PedEntry& e : g_peds) p += e.d <= float(S.pedDist);
@@ -1209,7 +1210,7 @@ int buildMenu() {
         .integer("Thickness", &S.chThick, 1, 6, 1, "%d px", "Line thickness.", sv)
         .integer("Gap", &S.chGap, 0, 16, 1, "%d px", "Space in the middle.", sv)
         .toggle("Outline", &S.chOutline, "A dark edge so it shows on bright scenes.", sv)
-        .toggle("Only When Aiming", &S.chAiming, "Only while you aim a weapon (IS_PLAYER_FREE_AIMING, not yet verified in GTA VI).", sv).exp();
+        .toggle("Only When Aiming", &S.chAiming, "Only while you aim a weapon.", sv);
 
     auto labels = [](const GameName* t, int n) {
         std::vector<std::string> v;
@@ -1231,7 +1232,7 @@ int buildMenu() {
             .list("Icon", &L.icon, icons,
                   kMmKinds[k].vehicle ? "The icon on the map. Car, Boat, Plane picks by the vehicle's type. Style's Own keeps the style's."
                                       : "The icon on the map. X is the game's dead-ped icon. Style's Own keeps the style's.", sv)
-            .toggle("Pulse", &L.pulse, "The blip pulses (the game's blip_modifier_pulse_forever; not yet tested in game).", sv).exp();
+            .toggle("Pulse", &L.pulse, "The blip pulses.", sv);
         ui::get(lookM).link(kMmKinds[k].title, page, kMmKinds[k].desc, {});
         const int kk = k;
         ui::get(lookM).val([kk] {
@@ -1243,15 +1244,15 @@ int buildMenu() {
         });
     }
     ui::get(lookM).integer("Blip Size", &S.mmSize, 50, 200, 10, "%d%%",
-                           "Size of all of Kerosene's blips (SET_BLIP_SCALE; not yet tested in game). 100% is each style's own size.",
-                           refreshed).exp();
+                           "Not available: the game takes a blip's size and ignores it (50% and 100% look the same on the minimap).",
+                           refreshed).na();
 
     const int mmM = ui::create("Game Minimap Blips");
     ui::get(mmM)
         .toggle("Show On Game Minimap", &S.mm,
                 "Puts the peds and vehicles around you on the game's own minimap and pause map, as the game's blips, "
                 "following them. Uses the Ped ESP and Vehicle ESP type filters. They are part of the game's picture: "
-                "Hide From Capture can't hide them, Clean Recording Mode takes them off.", sv).exp()
+                "Hide From Capture can't hide them, Clean Recording Mode takes them off.", sv)
         .toggle("Peds", &S.mmPeds, "A blip on each ped that passes the Ped ESP type filters. Peds in a vehicle show as the vehicle's blip while Vehicles is on.", sv)
         .toggle("Vehicles", &S.mmVehicles, "A blip on each vehicle that passes the Vehicle ESP filters (not yours), coloured by its driver: police, hostile.", sv)
         .toggle("Dead Peds", &S.mmDead, "Dead peds get the Dead look (an X) instead of disappearing.", sv)
@@ -1278,7 +1279,7 @@ int buildMenu() {
 
     const int radarM = ui::create("Radar");
     ui::get(radarM)
-        .toggle("Game Minimap Blips", &S.mm, "The peds and vehicles around you as blips on the game's own minimap and pause map.", sv).exp()
+        .toggle("Game Minimap Blips", &S.mm, "The peds and vehicles around you as blips on the game's own minimap and pause map.", sv)
         .link("Game Minimap Settings", mmM, "What gets a blip, how far, how many, and how they look.")
         .toggle("Overlay Radar", &S.radar, "Kerosene's own square radar, drawn over the game.", sv)
         .link("Overlay Radar Settings", radarOvM, "Position, size, range, rotation and what it shows.");
@@ -1293,7 +1294,7 @@ int buildMenu() {
         .list("Speed Units", &S.infoUnits, names(kUnitNames, 2), "mph or km/h.", sv)
         .toggle("Game Time", &S.infoTime, "The in-game clock.", sv)
         .toggle("FPS", &S.infoFps, "Frames per second.", sv)
-        .toggle("Wanted Level", &S.infoWanted, "Your stars. EXP: the engine reads them with the player index, which the native table disputes; compare with the HUD.", sv).exp()
+        .toggle("Wanted Level", &S.infoWanted, "Your stars.", sv)
         .toggle("Nearby Counts", &S.infoCounts, "Peds and vehicles within the ESP distances that pass the filters.", sv);
 
     const int styleM = ui::create("Colours & Style");
@@ -1323,7 +1324,7 @@ int buildMenu() {
                 "You still see the menu and visuals, but screen recordings, display capture (OBS), screenshots and screen "
                 "sharing don't. Windows 10 2004 or later. OBS Game Capture never records Kerosene anyway: it draws in its own window.",
                 [] { ui::hideFromCapture(S.hideCapture); save(); })
-        .exp()
+        
         .val([] {
             const int st = ui::captureState();
             if (!S.hideCapture) return std::string();

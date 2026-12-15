@@ -348,6 +348,7 @@ int create(const char* title, const char* image) {
     g_menus.back().image = image ? image : "";
     return int(g_menus.size() - 1);
 }
+int count() { return int(g_menus.size()); }
 Menu& get(int id) { return g_menus[size_t(id)]; }
 static void refreshThemeLists(const std::vector<std::string>& names) {
     for (Menu& m : g_menus)
@@ -355,6 +356,7 @@ static void refreshThemeLists(const std::vector<std::string>& names) {
             if (it.i == &settings.accent) it.opts = names;
 }
 int currentMenu() { return g_nav.empty() ? -1 : g_nav.back().menu; }
+int selectedIndex() { return g_nav.empty() ? -1 : g_nav.back().sel; }  // the row the cursor is on (local build)
 
 static Item& addItem(Menu& m, Type t, std::string label, std::string desc) {
     m.items.emplace_back();

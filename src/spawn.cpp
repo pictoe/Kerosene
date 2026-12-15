@@ -22,8 +22,8 @@ namespace vspawn {
 namespace {
 constexpr uint32_t kBuild = 1794606036u;
 constexpr uint64_t kPinRva = 0x381A110, kUnpinRva = 0x205D410;
-constexpr uint64_t kVehicleTask = 0xB160382E3F59FF92ull, kPedTask = 0x50C400F33D4A0D55ull;
-constexpr uint64_t kCreateVehicle = 0xE964952958DEF7B3ull, kCreatePed = 0x84FAC91ED5FE7B56ull;
+constexpr uint64_t kVehicleTask = 0xB160382E3F59FF92ull, kPedTask = 0x50C400F33D4A0D55ull, kObjectTask = 0x5A67CA801EB43EC7ull;
+constexpr uint64_t kCreateVehicle = 0xE964952958DEF7B3ull, kCreatePed = 0x84FAC91ED5FE7B56ull, kCreateObject = 0xB5D931480F975EE7ull;
 constexpr int kMaxFrames = 300;
 constexpr int kGiveFrames = 90;  // an item give reports back within a few frames
 
@@ -31,14 +31,7 @@ uint64_t g_imgLo = 0, g_imgHi = 0;
 int g_slot = -1;
 
 bool readable(uint64_t p, size_t n) {
-    if (p < 0x10000 || p + n < p) return false;
-    MEMORY_BASIC_INFORMATION mi;
-    for (uint64_t q = p & ~0xFFFull; q < p + n; q += 0x1000) {
-        if (!VirtualQuery(reinterpret_cast<void*>(q), &mi, sizeof(mi)) || mi.State != MEM_COMMIT ||
-            (mi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || !(mi.Protect & 0xEE))
-            return false;
-    }
-    return true;
+    return util::memReadable(p, n);
 }
 uint64_t rd64(uint64_t p) { return readable(p, 8) ? *reinterpret_cast<uint64_t*>(p) : 0; }
 uint32_t rd32(uint64_t p) { return readable(p, 4) ? *reinterpret_cast<uint32_t*>(p) : 0; }
@@ -207,10 +200,28 @@ bool ped(uint64_t key, Vector3 pos, float heading, Ped* out, std::string* why) {
     return finish(task, out, "ped", why);
 }
 
+// A prop (any model with an archetype, ours included: newmodel\\NOTES.md). ViceHook's block: model, position, 0, 1, five zeros, type token.
+bool object(uint64_t key, Vector3 pos, Entity* out, std::string* why) {
+    std::string w;
+    if (!why) why = &w;
+    if (!ready(why)) return false;
+    uint64_t prog = currentProgram();
+    if (!prog) { *why = "no script program found on any TLS slot"; return false; }
+    uint32_t token = tokenFor(prog, kObjectTask);
+    if (!token) { *why = "this script program has no object task type"; return false; }
+    uint64_t cells[11] = {key, 0, 0, 0, 1, 0, 0, 0, 0, 0, token};
+    memcpy(&cells[1], &pos, 16);
+    nativeInit(kCreateObject);
+    for (uint64_t c : cells) nativePush64(c);
+    uint64_t task = nativeCall()[0];
+    return finish(task, out, "object", why);
+}
+
 // Give an inventory item (weapons are items for the story characters, whose inventory is persistent):
 // VI_GIVE_ITEM_TO_PED_ASYNC (ped, 48-byte item block, cancel token, type token) -> task. The block is the one the
 // scripts fill (ScriptHook VI's notes): +0x10 item hash, +0x18 count | -1 << 32, +0x24 reason "DEFAULT", +0x28 1.
 bool giveItemRaw(const Ped& p, uint32_t item, uint64_t c3, uint64_t c4, uint64_t c5, std::string* why);
+uint64_t g_giveParent[2] = {0, 0};
 bool giveItem(const Ped& p, uint32_t item, int count, std::string* why) {
     return giveItemRaw(p, item, uint64_t(uint32_t(count)) | (0xFFFFFFFFull << 32), 0xE4DF46D5ull << 32, 1, why);
 }
@@ -222,7 +233,7 @@ bool giveItemRaw(const Ped& p, uint32_t item, uint64_t c3, uint64_t c4, uint64_t
     if (!prog) { *why = "no script program found on any TLS slot"; return false; }
     uint32_t token = tokenFor(prog, kVehicleTask);
     if (!token) { *why = "no task type for the report"; return false; }
-    uint64_t b[6] = {0, 0, item, c3, c4, c5};
+    uint64_t b[6] = {g_giveParent[0], g_giveParent[1], item, c3, c4, c5};
     nativeInit(0xF6B90B9A3B4F8493ull);
     nativePush64(p.a);
     nativePush64(p.b);

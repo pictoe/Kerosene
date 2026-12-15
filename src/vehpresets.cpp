@@ -53,15 +53,7 @@ bool keeps(uint32_t preset, uint32_t item) {
 }
 
 bool readablePtr(uint64_t p, size_t n) {
-    if (p < 0x10000 || p + n < p) return false;
-#ifdef _WIN32
-    MEMORY_BASIC_INFORMATION mi;
-    for (uint64_t q = p & ~0xFFFull; q < p + n; q += 0x1000)
-        if (!VirtualQuery(reinterpret_cast<void*>(q), &mi, sizeof(mi)) || mi.State != MEM_COMMIT ||
-            (mi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || !(mi.Protect & 0xEE))
-            return false;
-#endif
-    return true;
+    return util::memReadable(p, n);
 }
 
 // The game's managed array of 32-bit hashes (seen in game: 4-byte elements from +0x28, the count at +0x10).

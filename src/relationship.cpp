@@ -196,7 +196,7 @@ int buildMenu() {
                  "doesn't). Game build 1.0.2.1 only.", [] {
             if (apply(g_target, false) && g_lock) g_locked = g_target;
         });
-        if (ok) m.exp(); else m.na();
+        if (!ok) m.na();
         m.toggle("Lock Relationship", &g_lock, "Keeps the relationship on the value last set (or the one it has now) "
                  "whatever happens in the story: when the game changes it, it's set back within a couple of seconds.", [] {
             if (!g_lock) return;
@@ -205,7 +205,7 @@ int buildMenu() {
             g_locked = g_pending.on ? g_pending.points : std::isfinite(v) ? int(std::lround(v)) : g_target;
             util::notify("Relationship locked on %d", g_locked);
         });
-        if (ok) m.exp(); else m.na();
+        if (!ok) m.na();
     };
     return id;
 }

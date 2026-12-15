@@ -17,8 +17,6 @@ std::vector<Ped> g_list;
 Ped g_sel;
 double g_nextScan = 0;
 int g_weaponSet = 0;
-int g_scenario = 0;
-int g_menuId = -1;
 std::vector<std::pair<std::string, uint32_t>> g_scenarios;  // Kerosene\scenarios.txt
 
 int selIndex() {
@@ -110,26 +108,15 @@ void reset() {
 }
 
 // Scenarios of addons came or went: refill the list on the open page.
-void reloadScenarios() {
-    loadScenarios();
-    if (g_menuId < 0) return;
-    for (ui::Item& it : ui::get(g_menuId).items) {
-        if (it.type != ui::Type::List || it.i != &g_scenario) continue;  // by its value, not its label (labels are translated)
-        it.opts.clear();
-        for (auto& s : g_scenarios) it.opts.push_back(s.first);
-        if (it.opts.empty()) it.opts.push_back("(none: see scenarios.txt)");
-        if (g_scenario >= int(it.opts.size())) g_scenario = 0;
-    }
-}
+void reloadScenarios() { loadScenarios(); }
+
+// Your own and the addons' scenarios: the Animations page lists them first.
+const std::vector<std::pair<std::string, uint32_t>>& ownScenarios() { return g_scenarios; }
 
 int buildMenu() {
     loadScenarios();
     int id = ui::create("NPC Inspector", "npc_inspector");
-    g_menuId = id;
     std::vector<std::string> sets(game::kWeaponSetNames, game::kWeaponSetNames + game::kWeaponSetCount);
-    std::vector<std::string> scen;
-    for (auto& s : g_scenarios) scen.push_back(s.first);
-    if (scen.empty()) scen.push_back("(none: see scenarios.txt)");
 
     ui::get(id)
         .toggle("Scan Nearby Peds", &g_scan, "Keep a list of the peds around you, refreshed every second, to cycle through.")
@@ -217,30 +204,27 @@ int buildMenu() {
             if (!needSel()) return;
             hold(g_sel);
             TASK::TASK_COWER(g_sel, 10000, game::me(), 0);
-        }).exp()
-        .action("Jump", "Jump on the spot.", [] { if (needSel()) TASK::TASK_JUMP(g_sel, TRUE); }).exp()
+        })
+        // TASK_JUMP does nothing on an NPC here (0 of 60 height samples off the ground); TASK_CLIMB lifts them about 2 m.
+        .action("Climb", "Climbs up what's in front of them.", [] {
+            if (!needSel()) return;
+            hold(g_sel);
+            TASK::TASK_CLIMB(g_sel, FALSE);
+        })
         .action("Wander", "Walk around normally.", [] {
             if (!needSel()) return;
             TASK::TASK_WANDER_STANDARD(g_sel, 10.f, 10);
-        }).exp()
-        .action("Stand Still", "Stop and stand for 15 seconds.", [] { if (needSel()) TASK::TASK_STAND_STILL(g_sel, 15000); }).exp()
+        })
+        .action("Stand Still", "Stop and stand for 15 seconds.", [] { if (needSel()) TASK::TASK_STAND_STILL(g_sel, 15000); })
         .action("Clear Tasks", "Cancel whatever the ped is doing.", [] {
             if (!needSel()) return;
             PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(g_sel, FALSE);
             TASK::CLEAR_PED_TASKS(g_sel, FALSE, FALSE);
-        }).exp()
-        .list("Scenario", &g_scenario, scen,
-              "Scenarios from Kerosene\\scenarios.txt. Their GTA VI names aren't public yet: capture real ones with the "
-              "ViceHook console (trace TASK_START_SCENARIO*) and add them there.")
-        .action("Play Scenario", "Start the scenario above on the selected ped.", [] {
-            if (!needSel()) return;
-            if (g_scenarios.empty()) return util::notify("No scenarios in Kerosene\\scenarios.txt yet");
-            hold(g_sel);
-            TASK::TASK_START_SCENARIO_IN_PLACE_HASH(g_sel, g_scenarios[size_t(g_scenario)].second, 0, TRUE, 0, -1.0f, FALSE);
-        }).exp()
-        .action("Play Animation",
-                "Not possible yet: GTA VI 1.0.2.1 has no animation task native (no TASK_PLAY_ANIM among the 6,829 known). "
-                "Use the behaviour commands and scenarios above.", {}).na()
+        })
+        .link("Play Scenario", anims::menuId(),
+              "Over 1,400 of the game's own actions for the selected ped: dance, smoke, sit, lean, phone, push-ups, yard work... "
+              "Pick a group, then an action; Stop Animation ends it.",
+              [] { needSel(); anims::playOnInspected(); })
         // ---- appearance ----
         .action("Next Outfit", "Swap the selected ped for the same character in its next outfit variant (_00 -> _01).",
                 [] { swapAppearance(+1); })
@@ -248,8 +232,7 @@ int buildMenu() {
         .link("Clothing", wardrobe::pedClothingMenu(),
               "Put any piece from the wardrobe catalog on the selected ped (tops, pants, shoes, hats, glasses, hair...), take "
               "pieces off again, or take everything off. Each piece is loaded by the game and goes on where the ped stands.",
-              [] { if (game::exists(g_sel)) wardrobe::pedClothingFor(g_sel, ""); })
-        .exp();
+              [] { if (game::exists(g_sel)) wardrobe::pedClothingFor(g_sel, ""); });
     return id;
 }
 

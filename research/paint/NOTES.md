@@ -89,3 +89,6 @@ car spawned from Kerosene. If the component pointer is 0 for a car, the natives 
 getting the game to create the component, e.g. `SET_VEHICLE_MOD_KIT`, 0x3A33F4F946FA55EE, vehicle, kit id). If it exists,
 `vmod add 0x587B20F4` (nitrous) is the first fit to try; the log shows the slot before and after.
 Parts and paint stay N/A in the menu until that probe passes.
+
+UPDATE 2026-12-14: parts and paint DO work (fit 0xF8D9720AB9633C40, take off 0xBAF45734DD937C4E, read 0x5F92584040AFFA8B, with
+the mod item hashes from the game's own data). In the menu as Vehicle Options > Mod Shop.

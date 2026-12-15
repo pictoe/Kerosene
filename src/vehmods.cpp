@@ -37,13 +37,7 @@ uint64_t g_base = 0;
 int g_state = 0;
 
 bool readable(uint64_t p, size_t n) {
-    if (p < 0x10000 || p + n < p) return false;
-    MEMORY_BASIC_INFORMATION mi;
-    for (uint64_t q = p & ~0xFFFull; q < p + n; q += 0x1000)
-        if (!VirtualQuery(reinterpret_cast<void*>(q), &mi, sizeof(mi)) || mi.State != MEM_COMMIT ||
-            (mi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || !(mi.Protect & 0xEE))
-            return false;
-    return true;
+    return util::memReadable(p, n);
 }
 bool peek(uint64_t p, void* out, size_t n) {
     if (!readable(p, n)) return false;

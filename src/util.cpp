@@ -11,6 +11,18 @@
 extern HMODULE g_module;  // main.cpp
 
 namespace util {
+bool memReadable(uint64_t p, size_t n) {
+    if (p < 0x10000 || p + n < p) return false;
+#ifdef _WIN32
+    static const HANDLE self = GetCurrentProcess();
+    for (uint64_t q = p; q < p + n || q == p; q = (q & ~0xFFFull) + 0x1000) {
+        uint8_t b;
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(self, reinterpret_cast<const void*>(q), &b, 1, &got) || got != 1) return false;
+    }
+#endif
+    return true;
+}
 
 std::string fmt(const char* f, ...) {
     char buf[1024];
@@ -295,7 +307,9 @@ bool Ini::load(const std::wstring& path) {
         if (l.empty() || l[0] == '#' || l[0] == ';' || l[0] == '[') continue;
         size_t eq = l.find('=');
         if (eq == std::string::npos) continue;
-        set(trim(l.substr(0, eq)), trim(l.substr(eq + 1)));
+        std::string k = trim(l.substr(0, eq));
+        while (k.rfind("Kerosene settings", 0) == 0) k = trim(k.substr(17));  // files written before 2026-12-14
+        set(k, trim(l.substr(eq + 1)));
     }
     return true;
 }
@@ -303,6 +317,7 @@ bool Ini::load(const std::wstring& path) {
 bool Ini::save(const std::wstring& path, const char* header) const {
     std::string out;
     if (header) out += header;
+    if (!out.empty() && out.back() != '\n') out += '\n';  // or the first setting ends up in the title
     for (const auto& p : kv) out += p.first + "=" + p.second + "\n";
     return writeFile(path, out);
 }

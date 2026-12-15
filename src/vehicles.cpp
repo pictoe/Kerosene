@@ -52,7 +52,6 @@ int g_topSpeed = 0;    // percent added (MODIFY_VEHICLE_TOP_SPEED)
 double g_nextSlow = 0;
 const float kPower[] = {1.0f, 1.5f, 2.0f, 3.0f, 5.0f, 10.0f, 25.0f, 50.0f};
 const char* const kPowerNames[] = {"x1 (stock)", "x1.5", "x2", "x3", "x5", "x10", "x25", "x50"};
-int g_rgb[6] = {255, 62, 165, 46, 230, 255};  // primary R G B, secondary R G B (kept for when a setter exists)
 
 bool shown(const models::Model& m) { return m.state >= 0 || g_showRejected; }
 
@@ -465,15 +464,15 @@ void spawn(uint64_t key, const std::string& label, const std::string& setup = st
 }
 
 void deleteAllSpawned() {
-    prune();
-    int n = 0;
-    for (Vehicle v : g_spawned) {
-        if (game::vehicle() == v) TASK::CLEAR_PED_TASKS_IMMEDIATELY(game::me(), FALSE, FALSE);
-        if (game::deleteEntity(v)) ++n;
-    }
-    prune();
-    if (!n) util::notify("Nothing to delete");
-    else util::notify(n == 1 ? "Deleted %d spawned vehicle" : "Deleted %d spawned vehicles", n);
+    jobs::post("Delete All Spawned", [] {
+        prune();
+        int n = 0;
+        const std::vector<Vehicle> all = g_spawned;
+        for (const Vehicle& v : all) n += game::exists(v) && game::deleteVehicle(v);
+        prune();
+        if (!n) util::notify("Nothing to delete");
+        else util::notify(n == 1 ? "Deleted %d spawned vehicle" : "Deleted %d spawned vehicles", n);
+    });
 }
 
 // Puts the model of the vehicle you're in, with its exact key and version, in vehicles_captured.txt under "Captured".
@@ -662,9 +661,12 @@ int buildSpawner() {
                      "Spawning one more deletes the oldest (never the one you're in).")
             .action("Delete Last Spawned", "Remove the last vehicle you spawned.", [] {
                 if (!game::exists(g_last)) return util::notify("Nothing to delete");
-                if (game::vehicle() == g_last) TASK::CLEAR_PED_TASKS_IMMEDIATELY(game::me(), FALSE, FALSE);
-                util::notify(game::deleteEntity(g_last) ? "Deleted %s" : "Couldn't delete %s", g_lastName.c_str());
-                prune();
+                const Vehicle v = g_last;
+                const std::string name = g_lastName;
+                jobs::post("Delete Last Spawned", [v, name] {
+                    util::notify(game::deleteVehicle(v) ? "Deleted %s" : "Couldn't delete %s", name.c_str());
+                    prune();
+                });
             })
             .val([] { return game::exists(g_last) ? g_lastName : std::string(); })
             .action("Delete All Spawned", "Remove every vehicle this spawner made that's still in the world.", [] { deleteAllSpawned(); })
@@ -703,11 +705,16 @@ int buildSpawner() {
     return id;
 }
 
+float halfLength(const Vehicle& v) { return footprint(game::modelOf(v)).halfLen; }
+
 int buildOptions() {
     int id = ui::create("Vehicle Options", "vehicle_options");
     const int speedo = speedometer::buildMenu();
     std::vector<std::string> powers(std::begin(kPowerNames), std::end(kPowerNames));
+    const int shop = vshop::buildMenu();
     ui::get(id)
+        .link("Mod Shop", shop, "Paint, liveries, stripes, wheels, body parts, neon, performance and full builds for the car you're in, anywhere. Every part the "
+              "game has for it.")
         .link("Speedometer", speedo, "Your vehicle's speed on screen: units, position, peak speed and an accuracy check.")
         .val([] { return std::string(speedometer::enabled() ? "On" : "Off"); })
         .action(i18n::tr("Next Preset"), i18n::tr("Puts the next of the game's presets for the car you're in: paint and trim on a plain car (a "
@@ -809,25 +816,8 @@ int buildOptions() {
         .action("Delete Current Vehicle", "Removes the vehicle you're in (you're put on foot first).", [] {
             Vehicle v = needVehicle();
             if (!v.valid()) return;
-            TASK::CLEAR_PED_TASKS_IMMEDIATELY(game::me(), FALSE, FALSE);
-            util::notify(game::deleteEntity(v) ? "Vehicle deleted" : "Couldn't delete the vehicle");
-        })
-        // ---- Paint and parts: N/A. They go through the mod shop's own script (item database), see the Apply Custom Paint text. ----
-        .integer("Primary Red", &g_rgb[0], 0, 255, 5, "%d", "Custom primary colour (red).").na()
-        .integer("Primary Green", &g_rgb[1], 0, 255, 5, "%d", "Custom primary colour (green).").na()
-        .integer("Primary Blue", &g_rgb[2], 0, 255, 5, "%d", "Custom primary colour (blue).").na()
-        .integer("Secondary Red", &g_rgb[3], 0, 255, 5, "%d", "Custom secondary colour (red).").na()
-        .integer("Secondary Green", &g_rgb[4], 0, 255, 5, "%d", "Custom secondary colour (green).").na()
-        .integer("Secondary Blue", &g_rgb[5], 0, 255, 5, "%d", "Custom secondary colour (blue).").na()
-        .action("Apply Custom Paint",
-                "Not possible yet: GTA VI 1.0.2.1 has no GTA V-style colour setter. Paint and parts are item-database items "
-                "that the mod shop's own script fits, and the game ignores the calls from a plugin outside the shop.",
-                {}).na()
-        .action("Upgrade Parts (Engine, Brakes, Gearbox)",
-                "Not possible yet: parts are fitted by the mod shop's own script, and the fit / remove calls do nothing "
-                "outside it (checked in 1.0.2.1). Engine Power and Top Speed Boost above are the performance options "
-                "that work.",
-                {}).na();
+            jobs::post("Delete Current Vehicle", [v] { util::notify(game::deleteVehicle(v) ? "Vehicle deleted" : "Couldn't delete the vehicle"); });
+        });
     return id;
 }
 
@@ -835,6 +825,7 @@ void tick(double now) {
     vtrackers::tick(now);
     vnokey::tick(now);
     vfuel::tick(now);
+    vshop::tick();
     // A vehicle that sinks through the ground in its first second is put back where it was made, once.
     for (size_t i = 0; i < g_watch.size();) {
         Watch& w = g_watch[i];
@@ -871,6 +862,13 @@ void tick(double now) {
         VEHICLE::MODIFY_VEHICLE_TOP_SPEED(v, float(g_topSpeed));  // once per vehicle you get into
         s_topApplied = v;
     }
+}
+
+bool spotFor(uint64_t key, Vector3* pos, float* heading) {
+    Spot s;
+    if (!findSpot(footprint(key), false, &s)) return false;
+    *pos = s.pos, *heading = s.heading;
+    return true;
 }
 
 }  // namespace vehicles

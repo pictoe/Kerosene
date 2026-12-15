@@ -13,6 +13,27 @@ const float kClearR[] = {25.f, 50.f, 100.f, 250.f};
 const char* const kClearNames[] = {"25 m", "50 m", "100 m", "250 m"};
 const char* const kClearWhatNames[] = {"Everything", "Peds", "Vehicles"};
 const char* const kGravity[] = {"Normal", "Low", "Very Low", "None"};
+// The game's own gravity (1.0.2.1): the physics' vector (0, 0, -9.8) at rva 0x6DD5290 and the number 9.8 at 0x6DD5D7C. SET_GRAVITY_LEVEL only
+// stores a level nothing reads (no reader in the exe; a car dropped from 8 m fell the same at every level). With these two changed the
+// car falls slowly, and hangs in the air at 0 (2026-12-14). Walking people keep their own fall.
+const float kGravityScale[] = {1.f, 0.4f, 0.12f, 0.f};
+bool setGravity(int level) {
+    if (level < 0 || level > 3) return false;
+    static int s_ok = -1;
+    auto* base = reinterpret_cast<uint8_t*>(getGameBase());
+    auto* z = reinterpret_cast<volatile float*>(base + 0x6DD5298);
+    auto* g = reinterpret_cast<volatile float*>(base + 0x6DD5D7C);
+    if (s_ok < 0) {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+        s_ok = nt->FileHeader.TimeDateStamp == KEROSENE_GAME_BUILD && std::fabs(std::fabs(*z) - 9.8f) < 0.01f && std::fabs(*g - 9.8f) < 0.01f;
+        util::log("world: gravity %s (%.2f, %.2f)", s_ok ? "ready" : "not found: not 1.0.2.1", *z, *g);
+    }
+    if (!s_ok) return false;
+    *z = -9.8f * kGravityScale[level];
+    *g = 9.8f * kGravityScale[level];
+    return true;
+}
 // CLEAR_AREA takes (position, radius, flags) as in RDR2, whose known flag names include PROJECTILES 0x1,
 // BROADCAST 0x80000 and AMBIENT_POPULATION 0x100000. Up to 0.9.0 Kerosene passed 0, and Clear Area did nothing
 // visible in game. 0x0B5C0583 is the value gta6master (MIT) passes, taken from a reference trainer; it carries
@@ -83,13 +104,14 @@ bool yours(const Ped& p, const Vehicle& mine) {
            (mine.valid() && inVehicle(p, mine));
 }
 
-// A story mission's own character or vehicle. IS_ENTITY_A_MISSION_ENTITY can't tell: in game (2026-12-06) it was
-// true for all 18 ordinary peds and vehicles around you, so GTA VI's ambient population is script-owned, and the
-// game's CLEAR_AREA spared them all too. The population type tells: GTA V's ePopulationType has 7 = mission and
-// 1-5 = the random kinds (permanent, parked, patrol, scenario, ambient). What Kerosene spawned is never one.
-constexpr uint32_t kPopMission = 7;
+// A story mission's own character or vehicle. IS_ENTITY_A_MISSION_ENTITY can't tell: it is also true for ordinary peds.
+// The population type can, but its numbers aren't GTA V's (7 = mission): measured in a running mission (2026-12-14,
+// 1.0.2.1), the mission's characters and car are 8 and name the script that made them, ordinary people and cars are 6
+// with no script. What Kerosene spawned is 8 too, so those are left out by its own list.
+constexpr uint32_t kPopScripted = 8;
 bool storyMission(const Entity& e) {
-    return g_spareMission && !game::spawnedByKerosene(e) && ENTITY::GET_ENTITY_POPULATION_TYPE(e) == kPopMission;
+    return g_spareMission && ENTITY::GET_ENTITY_POPULATION_TYPE(e) == kPopScripted && ENTITY::GET_ENTITY_SCRIPT(e) != 0 &&
+           !game::spawnedByKerosene(e);
 }
 
 // For the log: how many of each population type, and how many say "mission entity" (one line per Clear Area).
@@ -160,7 +182,7 @@ Cleared clearArea(float r, int what, int hops, bool log = false) {
         for (Ped p : a.peds) {
             if (!game::exists(p)) { ++out.peds; continue; }  // the game's clear took it
             if (keptPed(p) || inKeptVehicle(p)) { ++out.kept; continue; }
-            if (game::deleteEntity(p)) ++out.peds;
+            game::deleteEntity(p), ++out.peds;  // counted as asked for: the game takes them away a frame later
         }
     if (vehs)
         for (Vehicle v : a.vehs) {
@@ -172,7 +194,7 @@ Cleared clearArea(float r, int what, int hops, bool log = false) {
                 Ped occ = VEHICLE::GET_PED_IN_VEHICLE_SEAT(v, seat);
                 if (occ.valid() && game::exists(occ) && !PED::IS_PED_A_PLAYER(occ)) game::deleteEntity(occ);
             }
-            if (game::deleteEntity(v)) ++out.vehs;
+            game::deleteEntity(v), ++out.vehs;
         }
     g_frozen.erase(std::remove_if(g_frozen.begin(), g_frozen.end(), [](const Entity& e) { return !game::exists(e); }), g_frozen.end());
     g_rioters.erase(std::remove_if(g_rioters.begin(), g_rioters.end(), [](const Ped& e) { return !game::exists(e); }), g_rioters.end());
@@ -277,7 +299,7 @@ void reset() {
     g_freeze = g_riot = g_flee = g_keepClear = false;
     g_traffic = g_peds = 4;  // the density natives are per frame: not calling them hands density back to the game
     if (g_noCops) { g_noCops = false; PED::SET_CREATE_RANDOM_COPS(TRUE); }
-    if (g_gravity != 0) { g_gravity = 0; MISC::SET_GRAVITY_LEVEL(0); }
+    if (g_gravity != 0) { g_gravity = 0; setGravity(0); }
     if (std::fabs(g_speed - 1.f) > 0.001f) { g_speed = 1.f; MISC::SET_TIME_SCALE(1.0f); }
     weather::reset();
 }
@@ -297,7 +319,6 @@ int buildWorld() {
         .toggle("Spare Story Missions", &g_spareMission,
                 "Leaves a story mission's own characters and vehicles alone, so Clear Area can't break a mission. If "
                 "Clear Area keeps everything, switch this off (and tell us: ViceHook.log has a 'world: clear' line).")
-        .exp()
         .toggle("Keep Area Clear", &g_keepClear,
                 "Clears the area again every 1.5 s while you move (same radius and keeps as Clear Area), silently.")
         .toggle("Freeze Traffic & Peds", &g_freeze,
@@ -310,21 +331,24 @@ int buildWorld() {
         .toggle("Riot Includes You", &g_riotPlayer, "Rioters may target you too.")
         .list("Traffic Density", &g_traffic, names(kDensityNames),
               "How many new cars the game creates (moving and parked), held every frame. Cars already there stay: use "
-              "Clear Area. Above Normal the game may cap it.")
-        .exp()
+              "Clear Area. Above Normal nothing more was seen to appear: the game caps it.")
         .list("Pedestrian Density", &g_peds, names(kDensityNames),
               "How many new people the game creates (walking, ambient and scenario), held every frame. People already "
-              "there stay: use Clear Area. Above Normal the game may cap it.")
-        .exp()
-        .toggle("Peds Flee From You", &g_flee, "Every ambient ped runs from you (held every frame).")
-        .exp()
+              "there stay: use Clear Area. Above Normal nothing more was seen to appear: the game caps it.")
+        .toggle("Peds Flee From You", &g_flee, "People within 45 m of you run away for as long as this is on. Drivers stay in their cars.")
         .toggle("No Random Police", &g_noCops,
-                "No ambient police are created (patrols). Police sent after a wanted level still come.",
+                "Asks the game for no ambient police (patrols). Police sent after a wanted level still come. Not proven: in this "
+                "part of the story no patrols were seen at 8 places with it off either, so there was nothing for it to stop.",
                 [] { PED::SET_CREATE_RANDOM_COPS(g_noCops ? FALSE : TRUE); })
         .exp()
-        .list("Gravity", &g_gravity, names(kGravity), "World gravity level. Turn Everything Off sets it back to Normal.",
-              [] { MISC::SET_GRAVITY_LEVEL(g_gravity); })
-        .exp()
+        .list("Gravity", &g_gravity, names(kGravity),
+              "How hard cars, bikes and loose things are pulled down: Low and Very Low make jumps float, None lets them hang in the air. "
+              "People on foot still fall as usual. Turn Everything Off sets it back to Normal.",
+              [] {
+                  if (setGravity(g_gravity)) return;
+                  g_gravity = 0;
+                  util::notify("Gravity can't be changed on this game build");
+              })
         .action("Reveal Map",
                 "Clears the fog from the whole pause map, in a few seconds. Press it twice: this can't be undone. It's saved with "
                 "your game, and the game can only bring the fog back for the entire map at once, places you explored yourself "
@@ -350,6 +374,18 @@ void labArea(float r, uint32_t flags) {
               int(a.vehs.size()));
 }
 
+void labCount(float r) {
+    const Vector3 me = game::coords(game::me());
+    const Area a = gather(r, 400, hopsFor(r));
+    int pm = 0, vm = 0, fl = 0, foot = 0, footFl = 0;
+    float away = 0;
+    for (const Ped& p : a.peds) { away += game::dist(me, game::coords(p)); pm += ENTITY::GET_ENTITY_SPEED(p) > 2.5f; fl += PED::IS_PED_FLEEING(p) != 0;
+        if (!PED::IS_PED_IN_ANY_VEHICLE(p, FALSE, FALSE, FALSE) && !ENTITY::IS_ENTITY_A_MISSION_ENTITY(p)) foot++, footFl += PED::IS_PED_FLEEING(p) != 0; }
+    for (const Vehicle& v : a.vehs) vm += ENTITY::GET_ENTITY_SPEED(v) > 1.f;
+    util::log("lab: count %.0f m: fleeing %d, peds %d (running or driving %d, %.0f m away on average) vehicles %d (driving %d); passers-by on foot %d, of them fleeing %d", r, fl, int(a.peds.size()), pm,
+              a.peds.empty() ? 0.f : away / float(a.peds.size()), int(a.vehs.size()), vm, foot, footFl);
+}
+
 int buildTime() {
     int id = ui::create("Time & Weather", "time_weather");
     ui::get(id)
@@ -369,11 +405,23 @@ int buildTime() {
 
 int buildMission() {
     int id = ui::create("Mission", "mission");
-    ui::get(id)
-        .action("Force Mission Fail (Wasted)",
-                "GTA VI has no mission-abort native, so this fails the active mission the way the game does: you get "
-                "wasted (God Mode is switched off first) and the game's fail screen offers its retry / skip options. "
-                "Press twice to confirm.",
+    std::string why;
+    const bool ok = mission::supported(&why);
+    auto say = [&](const char* text) { return ok ? std::string(text) : "Not available: " + why + "."; };
+    auto mark = [&] { if (!ok) ui::get(id).na(); };
+    ui::get(id).action("Skip to Next Checkpoint",
+                       say("In a story mission: jumps to the mission's next checkpoint, the way the game's own Skip Checkpoint does. The "
+                           "part you skip counts as done. A cutscene may play first."), [] { mission::skip(); });
+    mark();
+    ui::get(id).action("Retry Checkpoint", say("In a story mission: starts again from the last checkpoint."), [] { mission::retry(); });
+    mark();
+    ui::get(id).action("Restart Mission", say("In a story mission: starts the mission from the beginning. Press twice to confirm."), [] { mission::restart(); });
+    mark();
+    ui::get(id).action("Quit Mission", say("Leaves the story mission you're in and puts you back in the open world. Press twice to confirm."), [] { mission::quit(); });
+    mark();
+    ui::get(id).action("Force Mission Fail (Wasted)",
+                "Fails the active mission the way the game does: you get wasted (God Mode is switched off first) and the game's fail "
+                "screen comes up. Press twice to confirm.",
                 [] {
                     double t = util::now();
                     if (t > g_failArmed) {
@@ -385,15 +433,12 @@ int buildMission() {
                     player::state().god = false;
                     player::applyOffs(before);
                     ENTITY::SET_ENTITY_HEALTH(game::me(), 0, Entity{}, FALSE, FALSE);
-                }).exp()
-        .action("Abort Mission Directly",
-                "Not possible yet: no mission, checkpoint or script-flow native has been identified in GTA VI 1.0.2.1. "
-                "Force Mission Fail is the working route.", {}).na()
-        .action("Skip to Next Checkpoint", "Not possible yet: no checkpoint native in this build.", {}).na();
+                });
     return id;
 }
 
 void tick(double now) {
+    mission::tick(now);
     Ped me = game::me();
     if (!me.valid()) return;
     // Every frame. SET_TIME_SCALE is held while slowed (as ViceMenu does) and set back to 1.0 once.
@@ -411,7 +456,17 @@ void tick(double now) {
         PED::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME(kDensity[g_peds]);
         PED::_SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME(kDensity[g_peds]);  // as gta6master holds it too
     }
-    if (g_flee) PLAYER::SET_ALL_RANDOM_PEDS_FLEE_THIS_FRAME(me);
+    // SET_ALL_RANDOM_PEDS_FLEE_THIS_FRAME moves nobody in 1.0.2.1 (0 of 20 fleeing), so the people around you are told to flee, as the NPC
+    // Inspector's Flee From You does. Twice a second; drivers are left alone, and so are story characters, bodyguards and spawned peds.
+    static double s_nextFlee = 0;
+    if (g_flee && now >= s_nextFlee) {
+        s_nextFlee = now + 0.5;
+        for (const Ped& p : gather(45.f, 60, hopsFor(45.f)).peds) {
+            if (PED::IS_PED_A_PLAYER(p) || PED::IS_PED_IN_ANY_VEHICLE(p, FALSE, FALSE, FALSE) || PED::IS_PED_FLEEING(p) || ENTITY::IS_ENTITY_A_MISSION_ENTITY(p) ||
+                bodyguards::isBodyguard(p)) continue;
+            TASK::TASK_FLEE_PED(p, me, 0, 0);
+        }
+    }
     static double s_nextCops = 0;  // a switch, not a per-frame native: held every 0.75 s in case a script turns it back
     if (g_noCops && now >= s_nextCops) { s_nextCops = now + 0.75; PED::SET_CREATE_RANDOM_COPS(FALSE); }
     if (g_keepClear && now >= g_nextKeepClear) {

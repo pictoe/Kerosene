@@ -53,6 +53,9 @@
 //  util
 // ============================================================================================
 namespace util {
+// Every page of [p, p + n) can be read now. Asks by copying one byte of each page: VirtualQuery also measures how far the
+// region goes, which in this game's multi-GB regions takes long enough to bring it to 1-2 fps (measured 2026-12-13).
+bool memReadable(uint64_t p, size_t n);
 std::string fmt(const char* f, ...);
 void notify(const char* f, ...);  // corner notification (skipped in clean recording mode) + one log line
 void toast(const char* f, ...);   // corner notification only: for when the same event already has its own log line
@@ -201,6 +204,7 @@ struct Menu {
     Menu& onEnter(std::function<void()> fn);     // the last item (a list): run fn on select, not on each change
 };
 
+int count();  // lab
 int create(const char* title, const char* image = nullptr);
 Menu& get(int id);
 void push(int id);
@@ -210,6 +214,7 @@ void close();
 bool isOpen();
 void refresh();  // re-run the current menu's rebuild()
 int currentMenu();
+int selectedIndex();  // the row the cursor is on in the current menu, -1 when none
 void textInput(const std::string& prompt, const std::string& initial, std::function<void(const std::string&)> done);
 bool textInputActive();
 
