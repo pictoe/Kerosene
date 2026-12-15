@@ -354,7 +354,11 @@ void save() {
                              "# base.* are the character's own body values, read before anything was changed: delete this file to start over.\n"))
         util::log("bodyshape: could not write bodyshape.ini");
 }
-void touch() { g_dirtySave = true; g_saveAt = util::now() + 1.0; }
+void touch() {
+    failsafe::beforeChange("Body Shape");  // 0.12.0: the lead's restore point, before their first change (a flag check after that)
+    g_dirtySave = true;
+    g_saveAt = util::now() + 1.0;
+}
 }  // namespace
 
 // For the Character Creator's Saved Looks: what's set for Jason (0) or Lucia (1), as keys without the character
@@ -1721,7 +1725,7 @@ void applyPose(uintptr_t ped, const Shape& sh, double now, bool changed) {
             }
             g_poseWhy = why;
             util::log("bodyshape: face, fit, bounce and standing can't run: %s", why.c_str());
-            util::toast("Body Shape: face, fit and bounce aren't available: %s", why.c_str());
+            util::toast("Body Shape: face, fit and bounce aren't available: %s", i18n::tr(why).c_str());
             return;
         }
         attach(H_POSE, &poseCallback);
@@ -1963,7 +1967,7 @@ bool usable(std::string* why) {
 bool header(ui::Menu& m) {
     std::string why;
     if (usable(&why)) return true;
-    m.info("Not Available", why, [why] { return why; });
+    m.info("Not Available", why, [why] { return i18n::tr(why); });
     return false;
 }
 float avgOf(const Shape& s, int kind) {
@@ -2066,6 +2070,7 @@ int rootMenu() { return g_root; }
 
 int buildMenu() {
     load();
+    const int firstPage = ui::menuCount();  // every page made here keeps its values in bodyshape.ini, not Remember Options
     g_root = ui::create("Body Shape", "body_shape");
     for (int g = 0; g < G_COUNT; ++g) {
         g_groupMenu[g] = ui::create(kGroupName[g]);
@@ -2122,7 +2127,7 @@ int buildMenu() {
     };
     ui::get(g_root).rebuild = [](ui::Menu& m) {
         m.info("Character", "Body Shape changes the story character you play, Jason or Lucia, each with their own settings (kept in "
-                            "Kerosene\\bodyshape.ini and put back every time you play them).", [] { return status(); });
+                            "Kerosene\\bodyshape.ini and put back every time you play them).", [] { return i18n::tr(status()); });
         if (!header(m)) return;
         Shape& s = cur();
         g_macro[0] = avgOf(s, 1);
@@ -2164,10 +2169,24 @@ int buildMenu() {
             g_bodyDirty = g_faceDirty = g_fitDirty = g_bounceDirty = true;
             touch();
             ui::refresh();
-            util::notify("Body Shape: %s's own body is back", whoName(g_who));
+            util::notify("Body Shape: %s's own body is back", i18n::tr(whoName(g_who)).c_str());
         });
     };
+    for (int id = firstPage; id < ui::menuCount(); ++id) ui::get(id).remember = false;
     return g_root;
+}
+
+// Reset Kerosene (0.12.0, #101): both characters' body, size, face, fit and bounce back to their own, saved at once.
+void resetAll() {
+    for (Shape& s : g_s) {
+        const auto base = s.base;
+        const float own = s.own;
+        s = Shape{};
+        s.base = base, s.own = own;
+    }
+    g_bodyDirty = g_faceDirty = g_fitDirty = g_bounceDirty = true;
+    g_dirtySave = true;
+    g_saveAt = util::now();
 }
 
 }  // namespace bodyshape

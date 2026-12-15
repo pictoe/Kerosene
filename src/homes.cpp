@@ -220,7 +220,15 @@ bool pay(int64_t price, std::string* how) {
     *how = "charged to BuckMe";
     return true;
 }
+// Into BuckMe. Worker fiber. Since 0.12.0 as the game's own deposit (wallet::creditBank): writing the bank number by hand
+// can make the game refuse bank transactions until a reload. The old write only where the deposit can't run.
 void refund(int64_t amount) {
+    if (amount <= 0) return;
+    if (wallet::bankCreditSupported()) {
+        const wallet::Result r = wallet::creditBank(amount);
+        if (r != wallet::Result::Ok) util::log("homes: BuckMe deposit of %lld: %s", (long long)amount, wallet::text(r));
+        return;
+    }
     int64_t bal[4] = {};
     if (wallet::balances(bal) == wallet::Result::Ok) wallet::set(std::min(wallet::kBuckMeCap, bal[1] + amount), nullptr, nullptr, wallet::Bucket::Bank);
 }

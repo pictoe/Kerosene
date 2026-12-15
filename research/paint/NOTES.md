@@ -92,3 +92,20 @@ Parts and paint stay N/A in the menu until that probe passes.
 
 UPDATE 2026-12-14: parts and paint DO work (fit 0xF8D9720AB9633C40, take off 0xBAF45734DD937C4E, read 0x5F92584040AFFA8B, with
 the mod item hashes from the game's own data). In the menu as Vehicle Options > Mod Shop.
+## 0.10.2: Vehicle Mods (PR #23 by Marek-Codex)
+- Paint: `vmods::paints()` walks the mod-item catalog once (g_ModItemCatalog RVA 0x0AB83EB8: +0x14 count, +0x18
+  offsets into g_ItemDatabaseBase 0x0AB83EC0; an entry is a mod item when +0x19 == 1, +0x20 is its hash, +0x10 its
+  meta with the slot at +0x0C), keeps the items in PAINT1/2/3 or 0x32A87BF6 whose 0xAC7E989CA0303B7A slot agrees and
+  whose 0xCC9674C536710C5C returns an RGB. Inside SEH, at most 3 tries, guarded by the 1.0.2.1 build check. About 4,000
+  paints in 1.0.2.1 (the log gives the count per slot).
+- `vmods::nearestPaint(slot, r, g, b)`: squared RGB distance. The secondary uses 0x96853611 and falls back to
+  0x32A87BF6.
+- Fit: read the current item, remove it (0xBAF45734DD937C4E), fit (0xF8D9720AB9633C40, vehicle, item, false), check
+  0.4 s later; a slot read that returns the slot hash itself means unknown. Original items of the four paint slots are
+  kept for Restore Original Paint (last car painted only).
+- Nitrous (VISE, static research): _HAS_NITROUS 0xCAC43A3DF62352DD, IS_NITROUS_ACTIVE 0x6A3A984C13B3B0E7,
+  _SET_NITROUS_LEVEL 0xF8608BD96BB7A1E7 (vehicle, 0..1; our NativeDB names this hash TASK::SET_NEXT_DESIRED_MOVE_STATE,
+  same RVA 0x4A907B0; VISE's disassembly says nitrous), _OVERRIDE_NITROUS_CAPACITY 0x20040CD6E8318D64. Unlimited
+  Nitrous fits NITROUS_BOOST_BASIC 0x587B20F4 in BOOST 0xCF237743 when missing, overrides the capacity to 100 if the
+  part doesn't take within 1 s, and sets the level to 1.0 every 0.25 s. Marked EXP until tested in game.
+- Still N/A: liveries and performance parts (each model's kit items, not mapped).

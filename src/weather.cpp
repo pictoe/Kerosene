@@ -405,7 +405,7 @@ void addItems(int menu) {
             const std::string desc = util::fmt(i18n::tr("%s weather (%s).").c_str(), i18n::tr(kGroupNames[g]).c_str(), kTypes[i].id);
             ui::get(sub[g]).action(kTypes[i].label, desc,
                                    [i] { apply(i); })
-                .val([i] { return g_cur == i ? std::string("On") : std::string(); });
+                .val([i] { return g_cur == i ? i18n::tr("On") : std::string(); });
         }
     }
     const int more = ui::create("More Weather Types");
@@ -419,6 +419,7 @@ void addItems(int menu) {
     ui::get(menu)
         .list("Weather", &g_sel, names, "Sets the weather at once, clouds and all, and it stays: the weather cycle waits.",
               [] { if (g_sel >= 0 && g_sel < int(g_main.size())) apply(g_main[size_t(g_sel)]); })
+        .quietRestore()  // the pick comes back; Keep This Weather (if it was on) puts it on again (Remember Options)
         .link("More Weather Types", more, "Every other weather type of the game: classic, seasonal and mission weathers.")
         .toggle("Keep This Weather", &g_keep,
                 "Also stops the game's weather updates, and puts the weather back at once if a mission or script "

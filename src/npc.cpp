@@ -17,6 +17,8 @@ std::vector<Ped> g_list;
 Ped g_sel;
 double g_nextScan = 0;
 int g_weaponSet = 0;
+int g_scenario = 0;
+int g_menuId = -1;
 std::vector<std::pair<std::string, uint32_t>> g_scenarios;  // Kerosene\scenarios.txt
 
 int selIndex() {
@@ -57,7 +59,7 @@ void hold(Ped p) {
 }
 
 std::string selName() {
-    if (!game::exists(g_sel)) return "none";
+    if (!game::exists(g_sel)) return i18n::tr("none");
     return models::prettyName(peds::nameOf(game::modelOf(g_sel)));
 }
 
@@ -85,7 +87,7 @@ void swapAppearance(int dir) {
         return util::notify("No other outfit variant of %s is known", peds::nameOf(key).c_str());
     Ped old = g_sel;
     std::string pretty = models::prettyName(name);
-    jobs::post(("Re-dressing as " + pretty).c_str(), [old, next, pretty] {
+    jobs::post(util::fmt("Re-dressing as %s", pretty.c_str()).c_str(), [old, next, pretty] {
         if (!game::exists(old)) return;
         Vector3 pos = game::coords(old);
         float h = game::heading(old);
@@ -108,21 +110,42 @@ void reset() {
 }
 
 // Scenarios of addons came or went: refill the list on the open page.
-void reloadScenarios() { loadScenarios(); }
+void reloadScenarios() {
+    loadScenarios();
+    if (g_menuId < 0) return;
+    for (ui::Item& it : ui::get(g_menuId).items) {
+        if (it.type != ui::Type::List || it.i != &g_scenario) continue;  // by its value, not its label (labels are translated)
+        it.opts.clear();
+        for (auto& s : g_scenarios) it.opts.push_back(s.first);
+        if (it.opts.empty()) it.opts.push_back("(none: see scenarios.txt)");
+        if (g_scenario >= int(it.opts.size())) g_scenario = 0;
+    }
+}
 
-// Your own and the addons' scenarios: the Animations page lists them first.
+// Your own and the addons' scenarios: the Animations page lists them first (local addition).
 const std::vector<std::pair<std::string, uint32_t>>& ownScenarios() { return g_scenarios; }
 
 int buildMenu() {
     loadScenarios();
+    // 0.11.0: the inspector's page is picking a ped (scan, next, aimed, marker) and who's picked; what to do with them is
+    // on Actions (freeze, clone, delete, bring, weapons, outfits), Tasks (flee, attack, scenarios...) and Clothing. The
+    // split pages keep their rows' remembered values under npc_inspector, and show who's picked too.
     int id = ui::create("NPC Inspector", "npc_inspector");
+    const int actionsM = ui::create("Actions", "npc_actions");
+    const int tasksM = ui::create("Tasks", "npc_tasks");
+    ui::get(actionsM).rememberAs = "npc_inspector";
+    ui::get(tasksM).rememberAs = "npc_inspector";
+    g_menuId = tasksM;  // the Scenario list (reloadScenarios)
     std::vector<std::string> sets(game::kWeaponSetNames, game::kWeaponSetNames + game::kWeaponSetCount);
+    std::vector<std::string> scen;
+    for (auto& s : g_scenarios) scen.push_back(s.first);
+    if (scen.empty()) scen.push_back("(none: see scenarios.txt)");
 
     ui::get(id)
         .toggle("Scan Nearby Peds", &g_scan, "Keep a list of the peds around you, refreshed every second, to cycle through.")
         .integer("Scan Radius", &g_radius, 5, 150, 5, "%d m", "How far the scan looks.")
         .action("Next Ped", "Select the next ped in the scan (nearest first).", [] { select(+1); })
-        .val([] { int i = selIndex(); return g_list.empty() ? std::string("0 found") : util::fmt("%d / %zu", i + 1, g_list.size()); })
+        .val([] { int i = selIndex(); return g_list.empty() ? i18n::tr("0 found") : util::fmt("%d / %zu", i + 1, g_list.size()); })
         .action("Previous Ped", "Select the previous ped in the scan.", [] { select(-1); })
         .action("Select Aimed Ped", "Select the ped you aimed at: aim at them, open the menu and press this (within 20 s).", [] {
             Entity e = game::recentAimedPed(20.0);
@@ -132,8 +155,16 @@ int buildMenu() {
         })
         .toggle("3D Selection Marker", &g_marker, "Floating marker above the selected ped, with its name and distance.")
         .info("Selected", "The ped your commands go to.", [] { return selName(); })
-        .toggle("Lock Tasks", &g_lockTasks, "Stop ambient reactions from cancelling the commands below.")
-        // ---- control ----
+        .link("Actions", actionsM, "Freeze, clone, delete or bring the selected ped, go to it or play as it, give it weapons, "
+              "change its outfit.")
+        .link("Tasks", tasksM, "Make the selected ped flee, attack, put its hands up, cower, wander, or play a scenario.")
+        .link("Clothing", wardrobe::pedClothingMenu(),
+              "Put any piece from the wardrobe catalog on the selected ped (tops, pants, shoes, hats, glasses, hair...), take "
+              "pieces off again, or take everything off. Each piece is loaded by the game and goes on where the ped stands.",
+              [] { if (game::exists(g_sel)) wardrobe::pedClothingFor(g_sel, ""); })
+        .exp();
+    ui::get(actionsM)
+        .info("Selected", "The ped your commands go to.", [] { return selName(); })
         .action("Freeze", "Pin the selected ped in place.", [] { if (needSel()) ENTITY::FREEZE_ENTITY_POSITION(g_sel, TRUE); })
         .action("Unfreeze", "Release a frozen ped.", [] { if (needSel()) ENTITY::FREEZE_ENTITY_POSITION(g_sel, FALSE); })
         .action("Clone", "Create a copy of the selected ped next to it (same model).", [] {
@@ -159,23 +190,29 @@ int buildMenu() {
         .action("Bring to Me", "Move the selected ped in front of you.", [] {
             if (needSel()) game::teleport(g_sel, game::offset(game::me(), 0.f, 2.0f, 0.f));
         })
-        .action("Play As Selected Ped", "Take over the selected ped and play as them (not story characters, a story scene's "
-                "cast, your bodyguards, animals or anyone in a vehicle: Peds > Copy Nearest NPC copies them). Peds > Restore Original Character brings you back; they stay in the world.", [] {
-            if (needSel()) peds::playAs(g_sel);
-        })
         .action("Go to Ped", "Move yourself next to the selected ped.", [] {
             if (!needSel()) return;
             bookmarks::rememberSpot();
             game::teleport(game::mover(), game::offset(g_sel, 0.f, -2.0f, 0.f));
         })
         // ---- weapons ----
+        .action("Play As Selected Ped", "Take over the selected ped and play as them (not story characters, a story scene's "
+                "cast, your bodyguards, animals or anyone in a vehicle: Model Changer > Copy Nearest NPC copies them). Model Changer > Restore Original Character brings you back; they stay in the world.", [] {
+            if (needSel()) peds::playAs(g_sel);
+        })
         .list("Weapon Set", &g_weaponSet, sets, "Which of the game's weapon sets to hand over.")
         .action("Give Weapons", "Give the selected ped the weapon set above (replaces what it carries).", [] {
             if (!needSel()) return;
             game::giveWeaponSet(g_sel, g_weaponSet);
-            util::notify("Gave the %s set", game::kWeaponSetNames[g_weaponSet]);
+            util::notify("Gave the %s set", i18n::tr(game::kWeaponSetNames[g_weaponSet]).c_str());
         })
         // ---- behaviour ----
+        .action("Next Outfit", "Swap the selected ped for the same character in its next outfit variant (_00 -> _01).",
+                [] { swapAppearance(+1); })
+        .action("Previous Outfit", "Swap the selected ped for its previous outfit variant.", [] { swapAppearance(-1); });
+    ui::get(tasksM)
+        .info("Selected", "The ped your commands go to.", [] { return selName(); })
+        .toggle("Lock Tasks", &g_lockTasks, "Stop ambient reactions from cancelling the commands below.")
         .action("Flee From You", "The selected ped runs away from you.", [] {
             if (!needSel()) return;
             hold(g_sel);
@@ -204,35 +241,34 @@ int buildMenu() {
             if (!needSel()) return;
             hold(g_sel);
             TASK::TASK_COWER(g_sel, 10000, game::me(), 0);
-        })
-        // TASK_JUMP does nothing on an NPC here (0 of 60 height samples off the ground); TASK_CLIMB lifts them about 2 m.
-        .action("Climb", "Climbs up what's in front of them.", [] {
-            if (!needSel()) return;
-            hold(g_sel);
-            TASK::TASK_CLIMB(g_sel, FALSE);
-        })
+        }).exp()
+        .action("Jump", "Jump on the spot.", [] { if (needSel()) TASK::TASK_JUMP(g_sel, TRUE); }).exp()
         .action("Wander", "Walk around normally.", [] {
             if (!needSel()) return;
             TASK::TASK_WANDER_STANDARD(g_sel, 10.f, 10);
-        })
-        .action("Stand Still", "Stop and stand for 15 seconds.", [] { if (needSel()) TASK::TASK_STAND_STILL(g_sel, 15000); })
+        }).exp()
+        .action("Stand Still", "Stop and stand for 15 seconds.", [] { if (needSel()) TASK::TASK_STAND_STILL(g_sel, 15000); }).exp()
         .action("Clear Tasks", "Cancel whatever the ped is doing.", [] {
             if (!needSel()) return;
             PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(g_sel, FALSE);
             TASK::CLEAR_PED_TASKS(g_sel, FALSE, FALSE);
-        })
-        .link("Play Scenario", anims::menuId(),
+        }).exp()
+        .list("Scenario", &g_scenario, scen,
+              "Scenarios from Kerosene\\scenarios.txt. Their GTA VI names aren't public yet: capture real ones with the "
+              "ViceHook console (trace TASK_START_SCENARIO*) and add them there.")
+        .action("Play Scenario", "Start the scenario above on the selected ped.", [] {
+            if (!needSel()) return;
+            if (g_scenarios.empty()) return util::notify("No scenarios in Kerosene\\scenarios.txt yet");
+            hold(g_sel);
+            TASK::TASK_START_SCENARIO_IN_PLACE_HASH(g_sel, g_scenarios[size_t(g_scenario)].second, 0, TRUE, 0, -1.0f, FALSE);
+        }).exp()
+        .action("Play Animation",
+                "Not possible yet: GTA VI 1.0.2.1 has no animation task native (no TASK_PLAY_ANIM among the 6,829 known). "
+                "Use the behaviour commands and scenarios above.", {}).na()
+        .link("Animations List", anims::menuId(),
               "Over 1,400 of the game's own actions for the selected ped: dance, smoke, sit, lean, phone, push-ups, yard work... "
-              "Pick a group, then an action; Stop Animation ends it.",
-              [] { needSel(); anims::playOnInspected(); })
-        // ---- appearance ----
-        .action("Next Outfit", "Swap the selected ped for the same character in its next outfit variant (_00 -> _01).",
-                [] { swapAppearance(+1); })
-        .action("Previous Outfit", "Swap the selected ped for its previous outfit variant.", [] { swapAppearance(-1); })
-        .link("Clothing", wardrobe::pedClothingMenu(),
-              "Put any piece from the wardrobe catalog on the selected ped (tops, pants, shoes, hats, glasses, hair...), take "
-              "pieces off again, or take everything off. Each piece is loaded by the game and goes on where the ped stands.",
-              [] { if (game::exists(g_sel)) wardrobe::pedClothingFor(g_sel, ""); });
+              "Pick a group, then an action; Stop Animation ends it. (Local addition.)",
+              [] { needSel(); anims::playOnInspected(); });
     return id;
 }
 
@@ -250,7 +286,8 @@ void tick(double now) {
 void drawHud() {
     if (!g_marker || !game::exists(g_sel) || ui::hidden()) return;
     Vector3 head = game::coords(g_sel);
-    head.z += 1.25f + 0.06f * std::sin(float(util::now()) * 4.f);  // gentle bob
+    // gentle bob, stepped 10 times a second (0.11.1: moving every frame, it repainted the overlay every frame)
+    head.z += 1.25f + 0.06f * std::sin(float(std::floor(util::now() * 10.0) / 10.0) * 4.f);
     float sx, sy;
     if (!game::worldToScreen(head, &sx, &sy)) return;
     const uint32_t a = ui::accent(), b = ui::accent2();

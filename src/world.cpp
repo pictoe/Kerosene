@@ -43,6 +43,7 @@ constexpr int kClearAreaFlags = 0x0B5C0583;
 std::vector<Entity> g_frozen;
 std::vector<Ped> g_rioters;
 double g_nextFreeze = 0, g_nextRiot = 0, g_nextKeepClear = 0;
+bool g_noTrains = false;  // Traffic Density None switched the game's random trains and boats off (#52)
 
 // ---- what is around you ----
 // GTA VI's nearby lists are short (yours holds about 16 entries), so a wide area is found the way Visuals finds it:
@@ -139,7 +140,10 @@ struct Cleared {
     int peds = 0, vehs = 0, kept = 0;
 };
 
-Cleared clearArea(float r, int what, int hops, bool log = false) {
+// sweep (Density None, below; 0.11.1, from akarakalp's pull request #111): what Kerosene spawned stays too, so None never
+// takes your cars; the game's own CLEAR_AREA isn't used; and when only people are swept, the drivers and passengers of
+// traffic stay (a car left without its driver would stand in the road).
+Cleared clearArea(float r, int what, int hops, bool log = false, bool sweep = false) {
     Cleared out;
     const Ped me = game::me();
     if (!game::exists(me)) return out;
@@ -155,17 +159,17 @@ Cleared clearArea(float r, int what, int hops, bool log = false) {
         util::log("world: clear %.0f m found %d peds, %d vehicles; %s", r, int(a.peds.size()), int(a.vehs.size()), census(all).c_str());
     }
 
-    if (what == 0 && ui::settings.experimental) {
+    if (what == 0 && ui::settings.experimental && !sweep) {
         MISC::CLEAR_AREA(c, r, kClearAreaFlags);
         FIRE::STOP_FIRE_IN_RANGE(c, r);
         GRAPHICS::REMOVE_DECALS_IN_RANGE(c, r);
     }
 
-    auto keptPed = [&](const Ped& p) { return yours(p, mine) || storyMission(p); };
+    auto keptPed = [&](const Ped& p) { return yours(p, mine) || storyMission(p) || (sweep && game::spawnedByKerosene(p)); };
     std::vector<Vehicle> keptVehs;
     for (Vehicle v : a.vehs) {
         if (!game::exists(v)) continue;
-        bool keep = v == mine || v == last || storyMission(v);
+        bool keep = v == mine || v == last || storyMission(v) || (sweep && (game::spawnedByKerosene(v) || !vehs));
         for (int seat = -1; seat < 3 && !keep; ++seat) {
             const Ped occ = VEHICLE::GET_PED_IN_VEHICLE_SEAT(v, seat);
             keep = occ.valid() && game::exists(occ) && keptPed(occ);
@@ -204,9 +208,9 @@ Cleared clearArea(float r, int what, int hops, bool log = false) {
 void clearNow() {
     const Cleared c = clearArea(kClearR[g_clearR], g_clearWhat, hopsFor(kClearR[g_clearR]), true);
     std::string kept = c.kept ? util::fmt(", kept %d (yours or story mission)", c.kept) : std::string();
-    if (g_clearWhat == 1) util::notify("Cleared %s: %d peds%s", kClearNames[g_clearR], c.peds, kept.c_str());
-    else if (g_clearWhat == 2) util::notify("Cleared %s: %d vehicles%s", kClearNames[g_clearR], c.vehs, kept.c_str());
-    else util::notify("Cleared %s: %d peds, %d vehicles%s", kClearNames[g_clearR], c.peds, c.vehs, kept.c_str());
+    if (g_clearWhat == 1) util::notify("Cleared %s: %d peds%s", i18n::tr(kClearNames[g_clearR]).c_str(), c.peds, kept.c_str());
+    else if (g_clearWhat == 2) util::notify("Cleared %s: %d vehicles%s", i18n::tr(kClearNames[g_clearR]).c_str(), c.vehs, kept.c_str());
+    else util::notify("Cleared %s: %d peds, %d vehicles%s", i18n::tr(kClearNames[g_clearR]).c_str(), c.peds, c.vehs, kept.c_str());
     if (c.peds + c.vehs == 0 && c.kept > 0 && g_spareMission)
         util::notify("Everything here counts as a story mission's: switch off Spare Story Missions to clear it");
     util::log("world: clear %s (%s): %d peds, %d vehicles removed, %d kept, game clear %s", kClearNames[g_clearR],
@@ -298,57 +302,73 @@ void reset() {
     stopRiot();
     g_freeze = g_riot = g_flee = g_keepClear = false;
     g_traffic = g_peds = 4;  // the density natives are per frame: not calling them hands density back to the game
+    if (g_noTrains) { VEHICLE::SET_RANDOM_TRAINS(TRUE); VEHICLE::SET_RANDOM_BOATS(TRUE); g_noTrains = false; }  // Unload too
     if (g_noCops) { g_noCops = false; PED::SET_CREATE_RANDOM_COPS(TRUE); }
     if (g_gravity != 0) { g_gravity = 0; setGravity(0); }
     if (std::fabs(g_speed - 1.f) > 0.001f) { g_speed = 1.f; MISC::SET_TIME_SCALE(1.0f); }
     weather::reset();
 }
 
-int buildWorld() {
+// 0.11.0: World holds Time & Weather (on the main menu before), and its own rows are grouped: Clear Area with its
+// settings on one page, the population on another (their remembered values stay under "world").
+int buildWorld(int timeM) {
     int id = ui::create("World", "world");
-    ui::get(id)
-        .list("Clear Radius", &g_clearR, names(kClearNames), "How far around you Clear Area and Keep Area Clear reach.")
-        .list("Clear What", &g_clearWhat, names(kClearWhatNames),
-              "Everything: peds, vehicles, and (with Experimental Options on) the game's own area clear for fires, "
-              "projectiles and debris. Peds: people only. Vehicles: vehicles and the people in them.")
+    const int clearM = ui::create("Clear Area", "world_clear");
+    const int popM = ui::create("Traffic & Peds", "world_population");
+    ui::get(clearM).rememberAs = "world";
+    ui::get(popM).rememberAs = "world";
+    ui::get(clearM)
         .action("Clear Area",
                 "Removes the peds and vehicles around you, also the ones you spawned with Kerosene. Keeps you, your "
                 "bodyguards, anyone riding with you and your current and last vehicle. The notification says how many "
                 "went. New ones keep arriving: set the densities to None to keep it empty.",
                 [] { clearNow(); })
+        .list("Clear Radius", &g_clearR, names(kClearNames), "How far around you Clear Area and Keep Area Clear reach.")
+        .list("Clear What", &g_clearWhat, names(kClearWhatNames),
+              "Everything: peds, vehicles, and (with Experimental Options on) the game's own area clear for fires, "
+              "projectiles and debris. Peds: people only. Vehicles: vehicles and the people in them.")
+        .toggle("Keep Area Clear", &g_keepClear,
+                "Clears the area again every 1.5 s while you move (same radius and keeps as Clear Area), silently.")
+        .noSave()  // it keeps deleting the people and cars around you: never on by itself at a start (Remember Options)
         .toggle("Spare Story Missions", &g_spareMission,
                 "Leaves a story mission's own characters and vehicles alone, so Clear Area can't break a mission. If "
                 "Clear Area keeps everything, switch this off (and tell us: ViceHook.log has a 'world: clear' line).")
-        .toggle("Keep Area Clear", &g_keepClear,
-                "Clears the area again every 1.5 s while you move (same radius and keeps as Clear Area), silently.")
-        .toggle("Freeze Traffic & Peds", &g_freeze,
-                "Freezes every ped and vehicle around you (rescanned every second, 80 m). Switching it off unfreezes them all. "
-                "Not your bodyguards or anyone in your vehicle.",
-                [] { if (!g_freeze) unfreezeAll(); })
-        .toggle("Riot Mode", &g_riot,
-                "Arms the peds around you and sets them on each other (not your bodyguards). Off: they calm down (tasks cleared).",
-                [] { if (!g_riot) stopRiot(); })
-        .toggle("Riot Includes You", &g_riotPlayer, "Rioters may target you too.")
+        .exp();
+    ui::get(popM)
         .list("Traffic Density", &g_traffic, names(kDensityNames),
               "How many new cars the game creates (moving and parked), held every frame. Cars already there stay: use "
-              "Clear Area. Above Normal nothing more was seen to appear: the game caps it.")
+              "Clear Area. None goes further: no trains or boats, and every second the traffic within 100 m is removed "
+              "(never your cars or anything Kerosene spawned). Above Normal the game may cap it.")
+        .exp()
         .list("Pedestrian Density", &g_peds, names(kDensityNames),
               "How many new people the game creates (walking, ambient and scenario), held every frame. People already "
-              "there stay: use Clear Area. Above Normal nothing more was seen to appear: the game caps it.")
-        .toggle("Peds Flee From You", &g_flee, "People within 45 m of you run away for as long as this is on. Drivers stay in their cars.")
+              "there stay: use Clear Area. None goes further: every second the people within 100 m are removed (never "
+              "people in cars, your bodyguards, story characters or anyone Kerosene spawned). Above Normal the game may cap it.")
+        .exp()
+        .toggle("Peds Flee From You", &g_flee, "Every ambient ped runs from you (held every frame).")
+        .exp()
         .toggle("No Random Police", &g_noCops,
                 "Asks the game for no ambient police (patrols). Police sent after a wanted level still come. Not proven: in this "
                 "part of the story no patrols were seen at 8 places with it off either, so there was nothing for it to stop.",
                 [] { PED::SET_CREATE_RANDOM_COPS(g_noCops ? FALSE : TRUE); })
+        .exp();
+    ui::get(id)
+        .link("Time & Weather", timeM, "Slow motion, the time of day, every weather type of the game, rain, wind and snow.")
+        .link("Clear Area", clearM, "Remove the peds and vehicles around you, how far and which, or keep the area clear.")
+        .toggle("Freeze Traffic & Peds", &g_freeze,
+                "Freezes every ped and vehicle around you (rescanned every second, 80 m). Switching it off unfreezes them all. "
+                "Not your bodyguards or anyone in your vehicle.",
+                [] { if (!g_freeze) unfreezeAll(); })
+        .noSave()  // Freeze Traffic and Riot Mode never start by themselves (Remember Options)
+        .toggle("Riot Mode", &g_riot,
+                "Arms the peds around you and sets them on each other (not your bodyguards). Off: they calm down (tasks cleared).",
+                [] { if (!g_riot) stopRiot(); })
+        .noSave()
+        .toggle("Riot Includes You", &g_riotPlayer, "Rioters may target you too.")
+        .link("Traffic & Peds", popM, "How many cars and people the game creates, peds fleeing from you, no random police.")
+        .list("Gravity", &g_gravity, names(kGravity), "World gravity level. Turn Everything Off sets it back to Normal.",
+              [] { MISC::SET_GRAVITY_LEVEL(g_gravity); })
         .exp()
-        .list("Gravity", &g_gravity, names(kGravity),
-              "How hard cars, bikes and loose things are pulled down: Low and Very Low make jumps float, None lets them hang in the air. "
-              "People on foot still fall as usual. Turn Everything Off sets it back to Normal.",
-              [] {
-                  if (setGravity(g_gravity)) return;
-                  g_gravity = 0;
-                  util::notify("Gravity can't be changed on this game build");
-              })
         .action("Reveal Map",
                 "Clears the fog from the whole pause map, in a few seconds. Press it twice: this can't be undone. It's saved with "
                 "your game, and the game can only bring the fog back for the entire map at once, places you explored yourself "
@@ -390,15 +410,20 @@ int buildTime() {
     int id = ui::create("Time & Weather", "time_weather");
     ui::get(id)
         .list("Slow Motion Preset", &g_speedPreset, names(kSpeedNames), "Game speed presets.", [] { g_speed = kSpeeds[g_speedPreset]; })
+        .noSave()  // the game speed and the clock always start as the game has them (Remember Options)
         .real("Game Speed", &g_speed, 0.1f, 1.0f, 0.05f, "%.2fx", "Fine control of game speed (MISC::SET_TIME_SCALE, held every frame).")
+        .noSave()
         .integer("Time of Day", &g_hour, 0, 23, 1, "%02d:00", "Scrub the clock: the game follows as you scroll.",
                  [] { CLOCK::SET_CLOCK_TIME(g_hour, g_minute, 0, FALSE); })
+        .noSave()
         .integer("Minute", &g_minute, 0, 55, 5, ":%02d", "Fine-tune the minute.", [] { CLOCK::SET_CLOCK_TIME(g_hour, g_minute, 0, FALSE); })
+        .noSave()
         .action("Morning 07:00", "", [] { g_hour = 7; g_minute = 0; CLOCK::SET_CLOCK_TIME(7, 0, 0, FALSE); })
         .action("Noon 12:00", "", [] { g_hour = 12; g_minute = 0; CLOCK::SET_CLOCK_TIME(12, 0, 0, FALSE); })
         .action("Sunset 19:00", "", [] { g_hour = 19; g_minute = 0; CLOCK::SET_CLOCK_TIME(19, 0, 0, FALSE); })
         .action("Midnight 00:00", "", [] { g_hour = 0; g_minute = 0; CLOCK::SET_CLOCK_TIME(0, 0, 0, FALSE); })
-        .toggle("Freeze Clock", &g_clockFrozen, "Stops time from passing.", [] { CLOCK::PAUSE_CLOCK(g_clockFrozen ? TRUE : FALSE, FALSE); });
+        .toggle("Freeze Clock", &g_clockFrozen, "Stops time from passing.", [] { CLOCK::PAUSE_CLOCK(g_clockFrozen ? TRUE : FALSE, FALSE); })
+        .noSave();
     weather::addItems(id);
     return id;
 }
@@ -472,6 +497,25 @@ void tick(double now) {
     if (g_keepClear && now >= g_nextKeepClear) {
         g_nextKeepClear = now + 1.5;
         clearArea(kClearR[g_clearR], g_clearWhat, std::max(2, hopsFor(kClearR[g_clearR]) / 2));  // lighter: it repeats
+    }
+
+    // Density None (#52; 0.11.1, from akarakalp's pull request #111): the multipliers above only hold for the frame they're
+    // called in, and plugin scripts run on about a third of the game's frames (20 ticks a second at 60 fps), so the game
+    // kept creating traffic and people on the others. None also switches off the game's random trains and boats, shrinks
+    // the range ambient cars are made in, and every second removes the traffic or people that still appeared within 100 m
+    // (never you, your cars, bodyguards, story-mission characters or anything Kerosene spawned). One sweep for both, and
+    // none while Keep Area Clear does the same.
+    const bool noTraffic = g_traffic == 0;
+    if (noTraffic != g_noTrains) {
+        VEHICLE::SET_RANDOM_TRAINS(noTraffic ? FALSE : TRUE);
+        VEHICLE::SET_RANDOM_BOATS(noTraffic ? FALSE : TRUE);
+        g_noTrains = noTraffic;
+    }
+    if (noTraffic) VEHICLE::SET_AMBIENT_VEHICLE_RANGE_MULTIPLIER_THIS_FRAME(0.f);
+    static double s_nextSweep = 0;
+    if ((g_traffic == 0 || g_peds == 0) && !g_keepClear && now >= s_nextSweep) {
+        s_nextSweep = now + 1.0;
+        clearArea(100.f, g_traffic == 0 && g_peds == 0 ? 0 : g_traffic == 0 ? 2 : 1, 2, false, true);
     }
 
     weather::tick(now);

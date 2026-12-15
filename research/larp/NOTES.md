@@ -34,13 +34,22 @@ not be run here (Wine does not start in this sandbox).
 
 ## Kerosene
 
-- Knows larp by its program's name (`larp*.exe`). Since 0.9.1 the automatic hotkeys are **F5** menu, F8 clean,
-  **F4** Ghost Observer, F11 noclip, **F12** First Person, and larp's keys can't be hotkeys (issue #5). larp's keys, read
-  in larp-amd's source on 2026-12-06 (v2026.12.06-amd-4.5, `crates/larp-hle/src/modules/gameinput.rs` and
-  `gameinput/mnk.rs`): F6 lets the mouse go (mouse and keyboard mode, `darner_mouse` / `LARP_MNK`), F7 its
-  first-person view (`first_person`, saved in larp's own settings; 4.3 and later), F9 its performance panel, F10 its
-  settings menu; diagnostics builds only: F7 frame capture, F8 the pass recorder. GIMZZY's build: F2 lets the mouse go.
-  Before 0.9.1 the menu was on F7 and Ghost Observer on F6. Menu Settings > Hotkeys > Emulator says "larp (CNF)".
+- Knows larp by its program's name (`larp*.exe`). The automatic hotkeys under larp are **F4** menu, **F3** clean,
+  **F1** Ghost Observer, F11 noclip, **F12** First Person since 0.10.2 (PR #49 by Marek-Codex; issues #43, #39), and
+  `F2/F5/F6/F7/F8/F9/F10` are reserved. larp's keys, read in larp-amd's source on 2026-12-06 (v2026.12.06-amd-4.5,
+  `crates/larp-hle/src/modules/gameinput.rs` and `gameinput/mnk.rs`): F6 lets the mouse go (mouse and keyboard mode,
+  `darner_mouse` / `LARP_MNK`), F7 its first-person view (`first_person`, saved in larp's own settings; 4.3 and
+  later), F9 its performance panel, F10 its settings menu; diagnostics builds only: F7 frame capture, F8 the pass
+  recorder. GIMZZY's build: F2 lets the mouse go. larpcity/larp added F5 (`FORCE_ON_FOOT_MODE`: W and S stay the stick
+  in a vehicle, commit `eca5641`) and F8 (vehicle camera auto-center, `4494143`) in `gameinput/mouse.rs` on 2026-12-06;
+  LarpCity, MiniXS, Vodka and bandaid have them. With the menu on F5 every opening flipped force on-foot, so after an
+  odd number of openings W and S stopped driving while A and D still steered (#43, #39; MiniXS in 0.10.2's testing).
+  Nerr (runtime\bin\larp.exe, "Nerr Launcher.exe" two folders up) keeps F1-F4, F7 and F9, so it has its own keys:
+  F5 / F8 / Home / F11 / F12 (its larp.exe has no force on-foot text, 2026-12-10). MiniXS (read in Androtim/MiniXS,
+  2026-12-10: F1 and F10 menu, F3 panel, F5 force on-foot, F6 mouse, F7 first person, F8 auto-center, F12
+  screenshot): F4 / F2 / Home / F11 / End. Before 0.9.1 the menu was on F7 and Ghost Observer on F6; from 0.9.1 to
+  0.10.1 they were F5 and F4 (clean F8). Menu Settings > Hotkeys > Emulator says "larp (CNF)", "Nerr (larp)",
+  "MiniXS (larp)" or "bandaid (larp)". A saved key that is one of the layer's goes back to automatic with a notification.
 - larp's first person holds the camera's view mode at 2 from the title's camera selector (title+0x8317A0, the mode
   at +0x98 of the object from title+0x5073C20). Kerosene's First Person asks for the same view through the camera
   component's request (+0xA8): while larp's is on, Kerosene's Off can't win. The First Person row says so under larp.

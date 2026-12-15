@@ -72,6 +72,7 @@ void load() {
         Place p;
         p.id = util::trim(f[0]), p.region = util::trim(f[4]), p.district = util::trim(f[5]), p.category = b->cat, p.name = unquote(f[8]);
         if (p.name.empty() || notABusiness(p.name)) continue;
+        if (p.id == "L306") continue;  // Taco Bomb, Kelly County: arriving there crashed the game 7 times (2026-12-15), owned or not
         p.at = game::vec(strtof(f[1].c_str(), nullptr), strtof(f[2].c_str(), nullptr), strtof(f[3].c_str(), nullptr));
         const uint32_t h = util::joaat(p.name.c_str());
         const int64_t raw2 = b->lo + int64_t(double(h % 1000) / 999.0 * double(b->hi - b->lo));
@@ -121,14 +122,33 @@ void payday() {
     util::log("businesses: payday %lld from %d, uncollected now %lld", (long long)total, n, (long long)uncollected());
 }
 
+// The place's ground height: locations.txt has none (z 0), and a blip under the ground crashed the game when you came
+// near it (Taco Bomb, 6 times, 2026-12-15). Learned on a visit (Go There) or when you come within 120 m.
+float knownZ(const Place& p) { return strtof(g_ini.get("z." + p.id, "0").c_str(), nullptr); }
+void learnZ(const Place& p, float z) {
+    if (!std::isfinite(z) || z == 0.f || std::fabs(knownZ(p) - z) < 0.5f) return;
+    g_ini.set("z." + p.id, util::fmt("%.1f", z)), saveIni();
+}
+float groundUnder(const Place& p) {
+    const Vector3 me = game::coords(game::me());
+    if (std::hypot(me.x - p.at.x, me.y - p.at.y) > 120.f) return 0.f;
+    const int h = SHAPETEST::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE(game::vec(p.at.x, p.at.y, me.z + 80.f), game::vec(p.at.x, p.at.y, me.z - 80.f), 1, game::me(), 7);
+    alignas(16) uint64_t hit[2] = {}, normal[2] = {}, ent[2] = {};
+    alignas(16) float end[4] = {};
+    if (vh::invoke<uint32_t>(0xAEF704E212175383ull, h, hit, end, normal, ent, FALSE) != 2 || !(hit[0] & 0xFF) || !std::isfinite(end[2])) return 0.f;
+    return end[2];
+}
+
+// Owned places get the same blip as a home for sale (style and icon as homes.cpp uses them), once their height is known.
 void updateBlips() {
     if (!engine::blips::available()) return;
     for (Place& p : g_all) {
         const bool want = owned(p);
         if (p.blip && !engine::blips::exists(p.blip)) p.blip = 0;
         if (!want) { if (p.blip) engine::blips::remove(p.blip), p.blip = 0; continue; }
-        if (!p.blip) {
-            p.blip = engine::blips::addAt(toVec3(p.at), util::joaat("blip_style_safehouse"));
+        if (knownZ(p) == 0.f) learnZ(p, groundUnder(p));
+        if (!p.blip && knownZ(p) != 0.f) {
+            p.blip = engine::blips::addAt(engine::Vec3{p.at.x, p.at.y, knownZ(p)}, util::joaat("blip_style_store"));
             engine::blips::setIcon(p.blip, util::joaat("blip_app_property"));
             engine::blips::setScale(p.blip, 0.8f);
         }
@@ -159,33 +179,62 @@ void sell(int i) {
         ui::refresh();
     });
 }
+void stepOutFront(const Vector3 place);
+// Never lands on the roof: landing on Taco Bomb's roof crashed the game 5 times in a row (2026-12-15, a plain lab tp
+// too, about 2 s after landing), so land 25 m off it, then step to the lowest ground around it.
 void goTo(int i) {
     if (PLAYER::GET_PLAYER_WANTED_LEVEL(game::me()) > 0) return util::notify("Lose the police first");
-    teleport::Request r;
-    r.to = g_all[size_t(i)].at;
-    r.mode = teleport::Mode::Ground;
-    r.label = g_all[size_t(i)].name;
-    if (!teleport::go(r)) return;
-    // The ground probe answers the highest surface, often the roof: once there, step down to the street out front (the
-    // nearest road node, which only loads near you), on the place's side of the road.
+    if (teleport::busy()) return util::notify("Still teleporting");
     const Vector3 place = g_all[size_t(i)].at;
-    jobs::post("Out front", [place] {
-        for (int k = 0; k < 100 && game::dist(game::coords(game::me()), place) > 40.f; ++k) WAIT(100);
-        WAIT(800);
-        alignas(16) float pos[8] = {};
-        alignas(16) float hdg[4] = {};
-        Vector3 probe = place;
-        probe.z = game::coords(game::me()).z;  // the place's own height is 0 (unknown) in locations.txt
-        const bool node = PATHFIND::GET_CLOSEST_VEHICLE_NODE_WITH_HEADING(probe, reinterpret_cast<Any>(pos), reinterpret_cast<Any>(hdg), 1, 3.0f, FALSE) != FALSE;
-        const float dx = place.x - pos[0], dy = place.y - pos[1], d = std::hypot(dx, dy);
-        util::log("businesses: road node %d at (%.1f, %.1f, %.1f), %.1f m from the place", node ? 1 : 0, pos[0], pos[1], pos[2], d);
-        if (!node || !std::isfinite(d) || d > 80.f || pos[2] == 0.f) return;
-        const float step = std::min(5.0f, d * 0.6f);
-        const Vector3 at = game::vec(pos[0] + (d > 0.1f ? dx / d * step : 0.f), pos[1] + (d > 0.1f ? dy / d * step : 0.f), pos[2] + 1.0f);
-        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(game::mover(), at, FALSE, FALSE, FALSE, -1.0f);
-        ENTITY::SET_ENTITY_HEADING(game::mover(), std::atan2(-dx, dy));
-        util::log("businesses: out front at (%.1f, %.1f, %.1f), %.1f m from the place", at.x, at.y, at.z, d - step);
+    const std::string name = g_all[size_t(i)].name;
+    jobs::post("Going to a business", [place, name] {
+        teleport::Request r;
+        r.to = game::vec(place.x, place.y + 25.f, 0.f);  // beside it, not on it; then the street (stepOutFront)
+        r.mode = teleport::Mode::Ground;
+        r.quiet = true;
+        r.label = name;
+        const teleport::Result res = teleport::land(r);
+        if (!res.ok) return util::notify("Couldn't get to %s", name.c_str());
+        stepOutFront(place);
+        util::notify("Teleported to %s", name.c_str());
     });
+}
+
+// Worker fiber, after hovering over the place: the lowest ground on a ring around the place is the street or the lot out front.
+void stepOutFront(const Vector3 place) {
+    {
+        const Vector3 c = game::coords(game::me());
+        if (std::hypot(c.x - place.x, c.y - place.y) > 40.f) return;
+    }
+    // GET_CLOSEST_VEHICLE_NODE_WITH_HEADING isn't in this build (calling it stalled the worker, 2026-12-15): look down
+    // from above on a ring around the place instead; the lowest ground near it is the street or the lot out front.
+    const float top = game::coords(game::me()).z + 30.f;
+    struct Hit { Vector3 p; float r; };
+    std::vector<Hit> hits;
+    for (float r : {7.f, 11.f, 15.f, 20.f, 26.f})
+        for (int k = 0; k < 16; ++k) {
+        const float a2 = float(k) * 0.3927f;
+        const float x = place.x + std::sin(a2) * r, y = place.y + std::cos(a2) * r;
+        const int h = SHAPETEST::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE(game::vec(x, y, top), game::vec(x, y, top - 120.f), 1, game::me(), 7);
+        alignas(16) uint64_t hit[2] = {}, normal[2] = {}, ent[2] = {};
+        alignas(16) float end[4] = {};
+        if (vh::invoke<uint32_t>(0xAEF704E212175383ull, h, hit, end, normal, ent, FALSE) == 2 && (hit[0] & 0xFF) && std::isfinite(end[2]))
+            hits.push_back({game::vec(end[0], end[1], end[2]), r});
+        }
+    if (hits.empty()) { util::log("businesses: out front: no ground found, staying"); return; }
+    for (const Place& pl : g_all)
+        if (pl.at.x == place.x && pl.at.y == place.y && knownZ(pl) == 0.f) learnZ(pl, groundUnder(pl));
+    float low = 1e9f;
+    for (const Hit& h : hits) low = std::min(low, h.p.z);
+    const Hit* best = nullptr;
+    for (const Hit& h : hits)
+        if (h.p.z < low + 0.8f && (!best || h.r < best->r)) best = &h;
+    const float dx = place.x - best->p.x, dy = place.y - best->p.y, d = std::hypot(dx, dy);
+    const Vector3 at = game::vec(best->p.x, best->p.y, best->p.z + 1.0f);
+    const float step = 0.f;
+    ENTITY::SET_ENTITY_COORDS_NO_OFFSET(game::mover(), at, FALSE, FALSE, FALSE, -1.0f);
+    ENTITY::SET_ENTITY_HEADING(game::mover(), std::atan2(-dx, dy));
+    util::log("businesses: out front at (%.1f, %.1f, %.1f), %.1f m from the place", at.x, at.y, at.z, d - step);
 }
 
 void placePage(ui::Menu& m) {
@@ -224,11 +273,13 @@ int buildMenu() {
         m.info("Income", "What your businesses pay each in-game day, at midnight.", [] { return homes::moneyText(dailyTotal()) + " a day"; });
         if (uncollected() > 0)
             m.action("Collect", "Income BuckMe couldn't hold when it was paid (BuckMe has a cap).", [] {
-                const int64_t u = uncollected();
-                g_ini.set("uncollected", "0"), saveIni();
-                deposit(u);
-                util::notify(uncollected() > 0 ? "BuckMe is full: %s still waiting" : "Collected", homes::moneyText(uncollected()).c_str());
-                ui::refresh();
+                jobs::post("Collecting", [] {
+                    const int64_t u = uncollected();
+                    g_ini.set("uncollected", "0"), saveIni();
+                    deposit(u);
+                    util::notify(uncollected() > 0 ? "BuckMe is full: %s still waiting" : "Collected", homes::moneyText(uncollected()).c_str());
+                    ui::refresh();
+                });
             }).val([] { return homes::moneyText(uncollected()); });
         m.link("My Businesses", g_mine, "The places you own.").val([n] { return std::to_string(n); });
         m.link("For Sale", g_sale, "Shops, restaurants and bars, gas stations, motels, clubs, services.");
@@ -280,9 +331,9 @@ void tick(double now) {
     next = now + 2.0;
     if (!g_loaded) load();
     static double blipsAt = 0;
-    if (now - blipsAt > 10.0) blipsAt = now, updateBlips();
+    if (now - blipsAt > 5.0) blipsAt = now, updateBlips();
     const int h = CLOCK::GET_CLOCK_HOURS();
-    if (g_lastHour >= 0 && h < g_lastHour && !jobs::busy()) payday();
+    if (g_lastHour >= 0 && h < g_lastHour) jobs::post("Payday", [] { payday(); });  // the deposit waits for the game
     g_lastHour = h;
 }
 

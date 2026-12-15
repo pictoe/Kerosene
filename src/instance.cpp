@@ -265,6 +265,13 @@ bool heartbeat(double now) {
 
 bool owner() { return !g_shared || g_owner; }
 
+// Any thread (pads.cpp's reader): the shared block's owner is another copy (after a hot reload, the new one).
+bool otherCopyOwns() {
+    if (!g_shared || !g_self) return false;
+    const int64_t o = g_shared->owner;
+    return o != 0 && o != g_self;
+}
+
 void rescan() {
     if (owner()) scan();
 }
@@ -282,9 +289,9 @@ void release() {
 }
 
 std::string status() {
-    if (!g_shared) return "no check";
-    return util::fmt("%s (game changed hands %lld time%s)", g_owner ? "this copy runs the game" : "waiting",
-                     (long long)g_shared->claims, g_shared->claims == 1 ? "" : "s");
+    if (!g_shared) return i18n::tr("no check");
+    return util::fmt("%s (game changed hands %lld time%s)", i18n::tr(g_owner ? "this copy runs the game" : "waiting").c_str(),
+                     (long long)g_shared->claims, i18n::plural(g_shared->claims));
 }
 
 }  // namespace instance

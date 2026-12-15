@@ -111,7 +111,7 @@ bool make(int i, Vector3 at, float heading) {
     for (int k = 0; k < 3; ++k) WAIT(0);  // its parts are set up in its first frames
     Car& c = g_cars[size_t(i)];
     if (!c.items.empty()) {
-        const int wrong = vshop::restore(v, c.items);
+        const int wrong = myshop::restore(v, c.items);
         util::log("garage: %s parts put back, %d not matched", c.name.c_str(), wrong);
     }
     if (vtrackers::enabled()) vtrackers::watch(v, true, c.name);  // the tracker comes off, the look stays
@@ -149,7 +149,7 @@ void saveCurrent(const std::string& typed) {
     const int known = indexOf(v);
     Car c = known >= 0 ? g_cars[size_t(known)] : Car{};
     c.key = game::modelOf(v);
-    c.items = vshop::parts(v);
+    c.items = myshop::parts(v);
     c.v = v;
     if (!util::trim(typed).empty()) c.name = util::trim(typed);
     if (c.name.empty()) c.name = modelName(c.key);
@@ -178,7 +178,7 @@ void buy(const models::Model& m) {
         g_cars.push_back(c);
         const int i = int(g_cars.size()) - 1;
         if (!make(i, at, hd)) { homes::refundBank(price); g_cars.pop_back(); return util::notify("%s couldn't be delivered: refunded", name.c_str()); }
-        g_cars[size_t(i)].items = vshop::parts(g_cars[size_t(i)].v);  // its factory parts are its look
+        g_cars[size_t(i)].items = myshop::parts(g_cars[size_t(i)].v);  // its factory parts are its look
         save();
         util::notify("Bought %s for %s (%s): it's beside you", name.c_str(), homes::moneyText(price).c_str(), how.c_str());
         ui::refresh();

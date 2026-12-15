@@ -22,8 +22,11 @@ namespace vspawn {
 namespace {
 constexpr uint32_t kBuild = 1794606036u;
 constexpr uint64_t kPinRva = 0x381A110, kUnpinRva = 0x205D410;
-constexpr uint64_t kVehicleTask = 0xB160382E3F59FF92ull, kPedTask = 0x50C400F33D4A0D55ull, kObjectTask = 0x5A67CA801EB43EC7ull;
-constexpr uint64_t kCreateVehicle = 0xE964952958DEF7B3ull, kCreatePed = 0x84FAC91ED5FE7B56ull, kCreateObject = 0xB5D931480F975EE7ull;
+constexpr uint64_t kVehicleTask = 0xB160382E3F59FF92ull, kPedTask = 0x50C400F33D4A0D55ull;
+constexpr uint64_t kCreateVehicle = 0xE964952958DEF7B3ull, kCreatePed = 0x84FAC91ED5FE7B56ull;
+// Objects (0.12.0, Spawn by Hash): the game's object create task and VI_CREATE_OBJECT_ASYNC (vicehook/docs/SPAWNING.md),
+// as Kyuhl wrote it first for his Spooner (pull request #106).
+constexpr uint64_t kObjectTask = 0x5A67CA801EB43EC7ull, kCreateObject = 0xB5D931480F975EE7ull;
 constexpr int kMaxFrames = 300;
 constexpr int kGiveFrames = 90;  // an item give reports back within a few frames
 
@@ -200,8 +203,9 @@ bool ped(uint64_t key, Vector3 pos, float heading, Ped* out, std::string* why) {
     return finish(task, out, "ped", why);
 }
 
-// A prop (any model with an archetype, ours included: newmodel\\NOTES.md). ViceHook's block: model, position, 0, 1, five zeros, type token.
-bool object(uint64_t key, Vector3 pos, Entity* out, std::string* why) {
+// An object (a prop): ViceHook's call (spawn.cpp spawnObject), through the slot found here. The game's own calls: model,
+// position, false, true, (unread), false, false, 0, the cancel token, the type token.
+bool object(uint64_t key, Vector3 pos, Object* out, std::string* why) {
     std::string w;
     if (!why) why = &w;
     if (!ready(why)) return false;
